@@ -1,0 +1,3188 @@
+---
+title: "CPR Zooplankton Biomass — Stage 2 Analysis"
+author: "Meiping Feng"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: no
+    df_print: paged
+---
+
+**Author:** Meiping Feng ([fmeiping\@126.com](mailto:fmeiping@126.com){.email})
+
+This script reproduces all manuscript figures and tables in the main text and Supplementary Information (except Fig. 5, a conceptual schematic prepared outside R) using two processed files supplied with this repository (see README): `data/processed/base_monthly.csv` (monthly biomass by polygon) and `data/processed/polygon_centroids_temporal_confidence.csv` (polygon temporal confidence classification). The latter identifies 34 high-temporal-confidence polygons (hTC, TC ≥ 0.6) and the 33-polygon subset used in coldest- vs warmest-decade comparisons (hTC2; one polygon excluded due to insufficient decade coverage --- see manuscript Methods).
+
+```{r Setup, include=FALSE}
+
+knitr::opts_chunk$set(
+  echo = FALSE,
+  fig.width = 8,      
+  fig.height = 6,     
+  fig.align = "center",
+  dpi = 300,          
+  message = FALSE,
+  warning = FALSE,
+  dev = "png",       
+  compression = "lzw",
+  out.width = "90%", 
+  cache = FALSE,
+  fig.pos = "H"
+)
+
+options(
+  dplyr.summarise.inform = FALSE,
+  width = 120,
+  scipen = 999
+)
+
+library(purrr)
+library(tidyverse)
+library(MASS)
+library(dplyr)
+library(stringr)
+library(readxl)
+library(writexl)
+library(ggplot2)
+library(readr)
+library(scales)
+library(maps)
+library(openxlsx)
+library(terra)
+library(sf)
+library(mgcv)
+library(gridExtra)
+library(data.table)
+library(tidyr)
+library(broom)
+library(viridis)
+library(patchwork)
+library(Kendall)
+library(kableExtra)
+library(RColorBrewer)
+library("rnaturalearthdata")
+library(ggspatial) 
+library(here)
+
+rm(list = setdiff(ls(), c("params")))  # keep knitr params if any
+
+options(dplyr.summarise.inform = FALSE)
+
+# Related functions
+# source(here::here("R", "functions.R"))
+source(here::here("functions.R"))
+
+Sys.setlocale("LC_ALL", "en_US.UTF-8")
+
+# Ensure output directories exist
+for (d in c(here("data", "processed"), here("output", "figures"), here("output", "tables"))) {
+  if (!dir.exists(d)) dir.create(d, recursive = TRUE)
+}
+
+```
+
+# Part 1 Data prepare
+
+```{r GlobalObjects, include=FALSE}
+
+# 1. FIGURE DIMENSIONS (cm)
+FIG_WIDTH_SINGLE <- 18.3  # 7.2 in
+FIG_HEIGHT_SHORT <- 11.4  # 4.5 in, for 2x2 panels
+FIG_HEIGHT_MED   <- 12.7  # 5.0 in, for moderate panels  
+FIG_HEIGHT_TALL  <- 23.4  # 9.2 in, for multi-panel like Fig1
+FIG_DPI          <- 600   
+
+# 2. LINE AND POINT SIZES (standard for 600 dpi, 18.3 cm width)
+LINE_AXIS    <- 0.5     # Axis lines and panel borders
+LINE_REF     <- 0.3     # Reference lines (decade markers, gridlines)
+LINE_POLYGON <- 0.15    # Map polygon borders
+LINE_TREND   <- 1.6     # Main trend lines in plots
+
+POINT_MAP_SIG <- 1.8    # Significance markers on maps
+POINT_SCATTER <- 4.2    # Main data points in scatter/line plots
+POINT_STROKE  <- 0.2    # White outline stroke for black dots
+
+# 3. MAP LABEL SIZE (for geom_sf_label/geom_text, ~7-8 pt at 600 dpi)
+LABEL_MAP_SIZE <- 2.2
+
+# 4. STANDARD COLOR PALETTES (Nature-style)
+col_diverge <- colorRampPalette(c("#2166AC", "#92C5DE", "#F7F7F7", 
+                                   "#F4A582", "#B2182B"))(100)
+col_sequential <- colorRampPalette(c("#FFFFD4", "#FED98E", "#FE9929", 
+                                      "#D95F0E", "#993404"))(100)
+
+LAND_COLOR <- "#F2F2F2"
+LAND_BORDER <- "#A0A0A0"
+# Categorical colors for groups
+col_total   <- "#1B9E77"
+col_copepod <- "#D95F02"
+col_others  <- "#7570B3"
+col_grow    <- "#E7298A"
+col_nongrow <- "#66A61E"
+
+# ============================================================
+# PART 2: SPATIAL PROJECTION & MAP DATA
+# ============================================================
+
+# Define polar projection (North Polar Stereographic)
+polar_crs <- "+proj=stere +lat_0=60 +lat_ts=60 +lon_0=-30 +k=1 +x_0=0 +y_0=0 +datum=WGS84 +units=m +no_defs"
+
+# Coordinate transformation function
+transform_coords <- function(lon, lat) {
+  tryCatch({
+    valid_idx <- !is.na(lon) & !is.na(lat) & is.finite(lon) & is.finite(lat)
+    if (sum(valid_idx) == 0) {
+      return(data.frame(x = numeric(0), y = numeric(0)))
+    }
+    
+    coords_sf <- data.frame(lon = lon[valid_idx], lat = lat[valid_idx]) %>%
+      st_as_sf(coords = c("lon", "lat"), crs = 4326) %>%
+      st_transform(crs = polar_crs)
+    
+    coords_transformed <- st_coordinates(coords_sf)
+    result_x <- rep(NA_real_, length(lon))
+    result_y <- rep(NA_real_, length(lat))
+    result_x[valid_idx] <- coords_transformed[, 1]
+    result_y[valid_idx] <- coords_transformed[, 2]
+    
+    data.frame(x = result_x, y = result_y)
+  }, error = function(e) {
+    data.frame(x = rep(NA_real_, length(lon)), y = rep(NA_real_, length(lat)))
+  })
+}
+
+# Load and transform world map
+world_map_filtered <- tryCatch({
+  map_data("world") %>%
+    filter(lat >= 38 & lat <= 70 & long >= -75 & long <= 15) %>%
+    filter(!is.na(lat) & !is.na(long))
+}, error = function(e) {
+  cat("Error loading world map data:", e$message, "\n")
+  return(NULL)
+})
+
+if (!is.null(world_map_filtered)) {
+  world_groups <- split(world_map_filtered, world_map_filtered$group)
+  
+  world_map_polar <- map_dfr(world_groups, function(group_data) {
+    if (nrow(group_data) > 0) {
+      transformed <- transform_coords(group_data$long, group_data$lat)
+      data.frame(
+        group = group_data$group[1],
+        region = group_data$region[1],
+        x = transformed$x,
+        y = transformed$y,
+        stringsAsFactors = FALSE
+      )
+    } else {
+      NULL
+    }
+  }) %>%
+    filter(!is.na(x) & !is.na(y))
+} else {
+  world_map_polar <- data.frame(
+    group = numeric(0), 
+    region = character(0),
+    x = numeric(0), 
+    y = numeric(0)
+  )
+}
+
+# Clean up temporary objects
+rm(world_map_filtered, world_groups)
+invisible(gc())
+
+# ============================================================
+# PART 3: TEMPORAL CLASSIFICATION CONSTANTS
+# ============================================================
+
+grow_months      <- 5:9
+nongrow_months   <- c(1:4, 10:12)
+decade_midpoints <- c(1964, 1975, 1985, 1995, 2005, 2016)
+decade_labels    <- c("1958-1970", "1971-1980", "1981-1990", 
+                      "1991-2000", "2001-2010", "2011-2021")
+
+# ============================================================
+# PART 4: PUBLICATION THEME FUNCTIONS
+# ============================================================
+
+# Main publication theme
+theme_pub_base <- function(
+  base_size = 9,
+  base_family = "Arial",  
+  title_size = NULL,
+  axis_title_size = NULL,
+  axis_text_size = NULL,
+  legend_pos = "bottom",
+  legend_direction = "horizontal",
+  grid_major = TRUE,
+  border = TRUE
+) {
+  # Auto-calculate sizes if not specified
+  if (is.null(title_size))      title_size      <- 14  # Panel labels
+  if (is.null(axis_title_size)) axis_title_size <- 11 
+  if (is.null(axis_text_size))  axis_text_size  <- 9  
+  
+  base_theme <- theme_minimal(base_size = base_size, base_family = base_family) +
+    theme(
+      # Text settings
+      text = element_text(family = base_family, color = "black"),
+      
+      # Axis settings
+      axis.title = element_text(size = axis_title_size, face = "bold"),
+      axis.text = element_text(size = axis_text_size),
+      axis.line = element_line(linewidth = LINE_AXIS, color = "black"),
+      axis.ticks = element_line(linewidth = LINE_AXIS, color = "black"),
+      axis.ticks.length = unit(0.15, "cm"),
+      
+      # Legend settings
+      legend.position = legend_pos,
+      legend.direction = legend_direction,
+      legend.title = element_text(size = 10, face = "bold"),
+      legend.text = element_text(size = 9),
+      legend.key.width = unit(0.5, "cm"),
+      legend.key.height = unit(0.4, "cm"),
+      legend.margin = margin(0, 0, 0, 0),
+      legend.box.margin = margin(0, 0, 0, 0),
+      
+      # Panel settings
+      plot.title = element_text(size = title_size, face = "bold", hjust = 0.5),
+      plot.tag = element_text(size = 12, face = "bold"),  # a, b, c labels
+      plot.tag.position = c(0.02, 0.98),
+      plot.margin = margin(0.2, 0.2, 0.2, 0.2, "cm"),
+      panel.spacing = unit(0.3, "cm")
+    )
+  
+  # Optional grid lines
+  if (grid_major) {
+    base_theme <- base_theme + 
+      theme(
+        panel.grid.major = element_line(linewidth = LINE_REF, color = "grey90"),
+        panel.grid.minor = element_blank()
+      )
+  } else {
+    base_theme <- base_theme + 
+      theme(panel.grid = element_blank())
+  }
+  
+  # Optional panel border
+  if (border) {
+    base_theme <- base_theme + 
+      theme(panel.border = element_rect(color = "black", fill = NA, linewidth = LINE_AXIS))
+  }
+  
+  return(base_theme)
+}
+
+# Spatial polar map theme
+theme_polar_map <- function(
+  legend_pos = "bottom",
+  title_size = 10,
+  legend_text_size = 9
+) {
+  theme_void() +
+    theme(
+      legend.position = legend_pos,
+      legend.key.height = unit(0.3, "cm"), 
+      legend.key.width = unit(3, "cm"), 
+      legend.title = element_text(size = 10, face = "bold", hjust = 0.5),
+      legend.text = element_text(size = legend_text_size),
+      legend.title.position = "top",
+      legend.text.position = "bottom",
+      plot.title = element_text(size = title_size, face = "bold", hjust = 0.5),
+      plot.tag = element_text(size = 12, face = "bold"),
+      plot.tag.position = c(0.02, 0.98),
+      plot.margin = margin(0.1, 0.1, 0.1, 0.1, "cm")
+    )
+}
+
+# Common scale functions
+scale_x_decades <- function(breaks_by = 10) {
+  scale_x_continuous(
+    breaks = seq(1960, 2020, breaks_by),
+    expand = c(0.01, 0.01)
+  )
+}
+
+scale_y_clean <- function(n_breaks = 5) {
+  scale_y_continuous(
+    breaks = scales::pretty_breaks(n_breaks),
+    expand = c(0.02, 0.02)
+  )
+}
+
+# Save function wrapper (ensures PNG + PDF output)
+save_nc_fig <- function(
+  plot, 
+  filename_base,  # without extension
+  width = FIG_WIDTH_SINGLE,
+  height = FIG_HEIGHT_MED,
+  formats = c("png", "pdf")
+) {
+  for (fmt in formats) {
+    ggsave(
+      filename = paste0("output/", filename_base, ".", fmt),
+      plot = plot,
+      width = width,
+      height = height,
+      units = "cm",
+      dpi = if (fmt == "png") FIG_DPI else NULL,
+      device = fmt
+    )
+  }
+  message(sprintf("Saved: %s (%.1f x %.1f cm)", filename_base, width, height))
+}
+
+```
+
+```{r DataRead, message=FALSE, warning=FALSE, include=FALSE}
+
+base_monthly <- read.csv(here::here("data", "processed", "base_monthly.csv"), stringsAsFactors = FALSE)
+
+polygon_centroids_TC <- read.csv(here::here("data", "processed", "polygon_centroids_temporal_confidence.csv"))
+hTC_polygons <- polygon_centroids_TC$Name[polygon_centroids_TC$is_hTC]
+hTC2_polygons <- polygon_centroids_TC$Name[polygon_centroids_TC$is_hTC2]
+
+# Spatial data (with preprocessing)
+shape_data <- tryCatch({
+  data <- st_read(here::here("data", "raw", "CPRStdAreasCrudeRes.shp"), quiet = TRUE)
+  st_crs(data) <- 4326              # Set CRS explicitly
+  st_make_valid(data)               # Fix invalid geometries
+}, error = function(e) {
+  stop("Error loading CPRStdAreasCrudeRes.shp: ", e$message)
+})
+# Pre-create hTC spatial data (used by multiple chunks)
+shape_data_hTC <- shape_data %>%
+  filter(Name %in% hTC_polygons) %>%
+  st_transform(polar_crs)
+
+```
+
+```{r Datapre, echo=FALSE, message=FALSE, warning=FALSE}
+# Calculate decadal monthly means for schematic figure
+# Aggregate by Decade and Month across all polygons
+decadal_monthly_summary <- base_monthly %>%
+  group_by(Decade, Month) %>%
+  summarise(
+    # Copepods component
+    Copepods_Mean = mean(Monthly_Mean_Copepods_Biomass_Filled, na.rm = TRUE),
+    Copepods_SD = sd(Monthly_Mean_Copepods_Biomass_Filled, na.rm = TRUE),
+    Copepods_N = sum(!is.na(Monthly_Mean_Copepods_Biomass_Filled)),
+    
+    # Euphausiids component
+    Euphausiids_Mean = mean(Monthly_Mean_Euphausiids_Biomass_Filled, na.rm = TRUE),
+    Euphausiids_SD = sd(Monthly_Mean_Euphausiids_Biomass_Filled, na.rm = TRUE),
+    Euphausiids_N = sum(!is.na(Monthly_Mean_Euphausiids_Biomass_Filled)),
+    
+    # Crustacean component (Copepods + Euphausiids)
+    Crustacean_Mean = mean(Monthly_Mean_Copepods_Euphausiids_Biomass_Filled, na.rm = TRUE),
+    Crustacean_SD = sd(Monthly_Mean_Copepods_Euphausiids_Biomass_Filled, na.rm = TRUE),
+    Crustacean_N = sum(!is.na(Monthly_Mean_Copepods_Euphausiids_Biomass_Filled)),
+    
+    # Other zooplankton component
+    Others_Mean = mean(Monthly_Mean_Others_Biomass_Filled, na.rm = TRUE),
+    Others_SD = sd(Monthly_Mean_Others_Biomass_Filled, na.rm = TRUE),
+    Others_N = sum(!is.na(Monthly_Mean_Others_Biomass_Filled)),
+    
+    # Total biomass
+    Total_Mean = mean(Monthly_Mean_Total_Biomass_Filled, na.rm = TRUE),
+    Total_SD = sd(Monthly_Mean_Total_Biomass_Filled, na.rm = TRUE),
+    Total_N = sum(!is.na(Monthly_Mean_Total_Biomass_Filled)),
+    
+    .groups = "drop"
+  )
+
+# Global summary variables used across multiple chunks
+n_polygons <- n_distinct(base_monthly$Name)     # hTC polygons (~34)
+n_htc2     <- length(hTC2_polygons)             # hTC2 polygons (~33), for Table S1
+year_range <- paste0(min(base_monthly$Year), "-", max(base_monthly$Year))
+
+```
+
+# Part 2 Visualization
+
+## **1** Spatial-temporal pattern
+
+### **1.1 Fig. 1** Spatiotemporal variation
+
+```{r Fig1_Spatiotemporal, echo=FALSE, message=FALSE, warning=FALSE}
+
+# ==================== DATA PREPARATION ====================
+sample_density <- base_monthly %>%
+  group_by(Name) %>%
+  summarise(Total_Samples = sum(Sample_Count, na.rm = TRUE), .groups = "drop")
+
+growing_biomass <- base_monthly %>%
+  filter(Month %in% grow_months) %>%
+  group_by(Name) %>%
+  summarise(Growing_Raw = mean(Monthly_Mean_Total_Biomass_Filled, na.rm = TRUE),
+            .groups = "drop")
+
+nongrowing_biomass <- base_monthly %>%
+  filter(Month %in% nongrow_months) %>%
+  group_by(Name) %>%
+  summarise(NonGrowing_Raw = mean(Monthly_Mean_Total_Biomass_Filled, na.rm = TRUE),
+            .groups = "drop")
+
+heatmap_total <- base_monthly %>%
+  group_by(Year, Month) %>%
+  summarise(Raw = mean(Monthly_Mean_Total_Biomass_Filled, na.rm = TRUE), .groups = "drop")
+
+heatmap_DC <- base_monthly %>%
+  group_by(Year, Month) %>%
+  summarise(Raw = mean(Monthly_Mean_Copepods_Euphausiids_Biomass_Filled, na.rm = TRUE),
+            .groups = "drop")
+
+heatmap_other <- base_monthly %>%
+  group_by(Year, Month) %>%
+  summarise(Raw = mean(Monthly_Mean_Others_Biomass_Filled, na.rm = TRUE), .groups = "drop")
+
+year_range       <- range(heatmap_total$Year, na.rm = TRUE)
+full_grid        <- expand.grid(Year = year_range[1]:year_range[2], Month = 1:12)
+heatmap_total    <- full_grid %>% left_join(heatmap_total,    by = c("Year", "Month"))
+heatmap_DC <- full_grid %>% left_join(heatmap_DC, by = c("Year", "Month"))
+heatmap_other    <- full_grid %>% left_join(heatmap_other,    by = c("Year", "Month"))
+
+sample_count_data <- base_monthly %>%
+  group_by(Year) %>%
+  summarise(Annual_Samples = sum(Sample_Count, na.rm = TRUE), .groups = "drop")
+
+spatial_data <- shape_data_hTC %>%
+  left_join(sample_density,     by = "Name") %>%
+  left_join(growing_biomass,    by = "Name") %>%
+  left_join(nongrowing_biomass, by = "Name")
+
+# ==================== MODULE 1: COLOR PALETTES ====================
+
+# === SCHEME D-3: cmocean.matter ===
+b_pal  <- colorRampPalette(c("#d4736a","#8c3b52","#4a1a42"))(150)
+c_pal  <- colorRampPalette(c("#fdecef","#f5b8ac","#d4736a"))(150)
+# Non-linear node placement: 0-9000 ~85% of palette, 9000-12000 last 15%
+df_pal <- colorRampPalette(c("#fdecef","#f5b8ac","#d4736a","#d4736a",
+                               "#8c3b52","#4a1a42","#2d0e3d","#1e0533"))(300)
+
+# Shared limits and breaks (same for both schemes)
+# Panel b: data range 5116-6192, keep full coverage
+b_limits <- c(5100, 6200)
+b_breaks <- c(5100, 5600, 6100)
+c_limits <- c(1630, 2050)
+c_breaks <- c(1630, 1840, 2050)
+df_limits <- c(0, 12000)
+df_breaks <- c(0, 3000, 6000, 9000, 12000)
+
+shared_raw_scale <- function(show_legend = TRUE) {
+  list(
+    scale_fill_gradientn(
+      colors   = df_pal,
+      limits   = df_limits,
+      na.value = "grey85",
+      oob      = scales::squish,
+      name     = expression(Biomass~(mu*g~C~m^{-3})),
+      breaks   = df_breaks,
+      labels   = c("0", "3000", "6000", "9000", "12000")),
+    if (!show_legend) guides(fill = "none")
+  )
+}
+
+# ==================== PANEL A: SAMPLING DENSITY ====================
+panel_a <- ggplot() +
+  create_base_map_layer(world_map_polar) +
+  geom_sf(data = spatial_data, aes(fill = Total_Samples),
+          color = "#2E2E2E", linewidth = 0.18) +
+  scale_fill_gradientn(
+    colors   = c("#F2F2F2", "#BDBDBD", "#4D4D4D"),
+    labels   = scales::number_format(big.mark = ""),
+    na.value = "gray95", oob = scales::squish
+  ) +
+  geom_sf_label(data = spatial_data, aes(label = Name),
+                size = 3.2, color = "white", fontface = "bold",
+                fill = "#2B4FA8", label.size = 0.15,
+                label.padding = unit(0.12, "lines")) +
+  coord_sf(crs = polar_crs, expand = FALSE) +
+  labs(title = expression(bold("Sampling density")), tag = "a") +  # manual tag
+  guides(fill = guide_colorbar(
+    title          = "Total\nsamples",
+    title.position = "left", title.hjust = 0.5,
+    barwidth       = unit(3.0, "cm"), barheight = unit(0.45, "cm"),
+    label.position = "bottom",
+    ticks.colour   = "#2B2B2B", ticks.linewidth = 0.5,
+    frame.colour   = "#2B2B2B", frame.linewidth  = 0.5
+  )) +
+  theme_void() +
+  theme(
+    legend.position = "bottom",
+    legend.title    = element_text(size = 8, face = "plain"),
+    legend.text     = element_text(size = 7),
+    legend.margin   = margin(l = 5, r = 5),
+    plot.title      = element_text(size = 9, face = "plain", hjust = 0.5,
+                                   margin = margin(t = 0, b = 3)),
+    plot.margin     = margin(5, 5, 5, 5)
+  )
+
+# ==================== PANELS B-C: SPATIAL BIOMASS MAPS ====================
+# tag_label passed explicitly to avoid patchwork nesting tag-count mismatch
+make_panel_bc <- function(fill_var, title_expr, fill_lims, fill_brks, palette, tag_label = "") {
+  ggplot() +
+    create_base_map_layer(world_map_polar) +
+    geom_sf(data = spatial_data, aes(fill = .data[[fill_var]]),
+            color = "#4A4A4A", linewidth = 0.20) +
+    scale_fill_gradientn(
+      colors   = palette,
+      limits   = fill_lims,
+      breaks   = fill_brks,
+      labels   = format(fill_brks, big.mark = ""),
+      na.value = "grey85",
+      oob      = scales::squish,
+      name     = expression(Biomass~(mu*g~C~m^{-3}))
+    ) +
+    coord_sf(crs = polar_crs, expand = FALSE) +
+    labs(title = title_expr, tag = tag_label) +  # manual tag
+    guides(fill = guide_colorbar(
+      title.position  = "left", title.hjust = 0.5,
+      barwidth        = unit(2.2, "cm"), barheight = unit(0.32, "cm"),
+      label.position  = "bottom",
+      ticks.colour    = "#2B2B2B", ticks.linewidth = 0.5,
+      frame.colour    = "#2B2B2B", frame.linewidth  = 0.4
+    )) +
+    theme_void() +
+    theme(
+      legend.position   = "bottom",
+      legend.title      = element_text(size = 7, face = "plain"),
+      legend.text       = element_text(size = 6.5),
+      legend.margin     = margin(t = -2, b = 0),
+      legend.box.margin = margin(t = -4),
+      plot.title        = element_text(size = 8, face = "plain", color = "#4d4d4d",
+                                       hjust = 0.5, margin = margin(t = 0, b = 1)),
+      plot.margin       = margin(2, 2, 2, 2)
+    )
+}
+
+panel_b <- make_panel_bc("Growing_Raw",
+                         expression(bold("Total biomass  (May\u2013Sep)")),
+                         b_limits, b_breaks, b_pal, tag_label = "b")
+panel_c <- make_panel_bc("NonGrowing_Raw",
+                         expression(bold("Total biomass  (Oct\u2013Apr)")),
+                         c_limits, c_breaks, c_pal, tag_label = "c")
+
+# ==================== PANELS D-F: HEATMAPS ====================
+theme_heatmap <- function(show_x = FALSE) {
+  theme_pub_base(base_size = 9, legend_pos = "none", grid_major = FALSE) +
+    theme(
+      axis.text.y         = element_text(size = 9, face = "bold"),
+      axis.title.y        = element_text(size = 10, face = "bold", angle = 90, vjust = 0.5),
+      axis.ticks.y        = element_line(color = "black", linewidth = 0.4),
+      axis.ticks.length.y = unit(0.15, "cm"),
+      axis.line.y         = element_line(color = "black", linewidth = 0.5),
+      panel.border        = element_blank(),
+      axis.line.x         = element_blank()
+    ) +
+    if (show_x) {
+      theme(
+        axis.text.x         = element_text(size = 9, face = "bold"),
+        axis.ticks.x        = element_line(color = "black", linewidth = 0.4),
+        axis.ticks.length.x = unit(0.2, "cm"),
+        axis.title.x        = element_text(size = 10, face = "bold", margin = margin(t = 3)),
+        axis.line.x         = element_line(color = "black", linewidth = 0.5)
+      )
+    } else {
+      theme(
+        axis.text.x  = element_blank(),
+        axis.ticks.x = element_blank(),
+        axis.title.x = element_blank()
+      )
+    }
+}
+
+y_labels_jms <- c("Jan", "", "", "", "May", "", "", "", "Sep", "", "", "")
+y_labels_rev  <- rev(y_labels_jms)
+may_pos        <- 12 - 5 + 1.5
+sep_pos        <- 12 - 9 + 0.5
+x_breaks       <- c(1970, 1980, 1990, 2000, 2010, 2020)
+x_labels       <- c("1970", "80", "90", "00", "10", "20")
+decade_ticks   <- data.frame(decade_x = x_breaks)
+
+# tag_label passed explicitly for same reason as make_panel_bc
+make_heatmap <- function(dat, ylab, tag_label = "") {
+  ggplot(dat, aes(x = Year, y = factor(Month, levels = 12:1))) +
+    geom_tile(aes(fill = Raw)) +
+    geom_hline(yintercept = c(may_pos, sep_pos), color = "white",
+               linewidth = 0.6, linetype = "dashed") +
+    geom_segment(aes(x = decade_x, xend = decade_x, y = 12.5, yend = 13.2),
+                 data = decade_ticks, color = "gray35", linewidth = 0.3) +
+    shared_raw_scale(show_legend = FALSE) +
+    scale_x_continuous(breaks = x_breaks, labels = x_labels, expand = c(0.01, 0.01)) +
+    scale_y_discrete(labels = y_labels_rev, expand = c(0.01, 0.01)) +
+    labs(x = NULL, y = ylab, tag = tag_label) +  # manual tag
+    coord_cartesian(clip = "off") +
+    theme_heatmap(show_x = FALSE) +
+    theme(plot.margin = margin(10, 8, 4, 8))
+}
+
+panel_d <- make_heatmap(heatmap_total,    "Total\nbiomass",        tag_label = "d")
+panel_e <- make_heatmap(heatmap_DC, "Dominant\ncrustaceans", tag_label = "e")
+panel_f <- make_heatmap(heatmap_other,    "Remaining\ntaxa",           tag_label = "f")
+
+# ==================== PANEL G: ANNUAL SAMPLES ====================
+panel_g <- ggplot(sample_count_data, aes(x = Year, y = -Annual_Samples)) +
+  geom_col(fill = "#bdbdbd", alpha = 0.8, width = 0.8, color = NA) +
+  geom_segment(aes(x = decade_x, xend = decade_x, y = 0, yend = -300),
+               data = decade_ticks, color = "gray35", linewidth = 0.3) +
+  scale_x_continuous(breaks = x_breaks,
+                     labels = c("1970", "1980", "1990", "2000", "2010", "2020"),
+                     expand = c(0.01, 0.01)) +
+  scale_y_continuous(breaks = c(-5000, 0), labels = c("5000", "0"),
+                     limits = c(-5500, 0), expand = c(0, 0)) +
+  labs(x = "Year", y = "Samples", tag = "g") +  # manual tag
+  coord_cartesian(clip = "off") +
+  theme_pub_base(base_size = 9, legend_pos = "none", grid_major = FALSE) +
+  theme(
+    axis.text.x         = element_text(size = 9, face = "bold"),
+    axis.text.y         = element_text(size = 8, face = "bold"),
+    axis.title.x        = element_text(size = 10, face = "bold", margin = margin(t = 3)),
+    axis.title.y        = element_text(size = 9, angle = 90, vjust = 0.5),
+    axis.ticks.length.x = unit(0.2, "cm"),
+    axis.ticks.x        = element_line(color = "black", linewidth = 0.4),
+    axis.line.x         = element_line(color = "black", linewidth = 0.5),
+    axis.line.y         = element_line(color = "black", linewidth = 0.5),
+    plot.margin         = margin(6, 8, 5, 8)
+  )
+
+# ==================== ASSEMBLY ====================
+panel_fg_combined <- panel_f / panel_g +
+  plot_layout(heights = c(1, 0.45), guides = "collect") &
+  theme(legend.position   = "bottom",
+        legend.key.width  = unit(3.6, "cm"),
+        legend.key.height = unit(0.35, "cm"),
+        legend.title      = element_text(size = 9, face = "bold"),
+        legend.text       = element_text(size = 8),
+        legend.margin     = margin(t = 5, b = 3))
+
+panel_fg_combined <- panel_fg_combined &
+  shared_raw_scale(show_legend = TRUE) &
+  guides(fill = guide_colorbar(
+    title          = expression(Biomass~(mu*g~C~m^{-3})),
+    title.position = "left", title.hjust = 0.5,
+    barwidth       = unit(17, "cm"), barheight = unit(0.35, "cm"),
+    label.position = "bottom",
+    ticks.colour   = "#2B2B2B", ticks.linewidth = 0.5,
+    frame.colour   = "#2B2B2B", frame.linewidth  = 0.5
+  ))
+
+bc_stack    <- panel_b / panel_c + plot_layout(heights = c(1, 1))
+down_column <- panel_d / panel_e / panel_fg_combined +
+  plot_layout(heights = c(1, 1, 1.35))
+
+# Apply uniform tag style; tags already set in labs()
+fig_abc <- (panel_a | bc_stack) +
+  plot_layout(widths = c(2.5, 1.2)) &
+  theme(plot.tag.position = c(0.0, 0.98),
+        plot.tag = element_text(size = 10, face = "bold"))
+
+fig_dfg <- down_column &
+  theme(plot.tag.position = c(0.0, 0.98),
+        plot.tag = element_text(size = 10, face = "bold"))
+
+# ==================== CAPTION ====================
+combined_full <- fig_abc / fig_dfg +
+  plot_layout(heights = c(1, 1.2))
+
+print(combined_full)
+
+ann_min <- min(sample_count_data$Annual_Samples, na.rm = TRUE)
+ann_max <- max(sample_count_data$Annual_Samples, na.rm = TRUE)
+
+Fig1_caption <- sprintf(
+"Fig. 1 | Spatial and temporal patterns of zooplankton biomass across the 34 CPR polygons in the North Atlantic (1958\u20132021). (a) CPR sampling density, (b) Spatial distribution of mean total zooplankton biomass during the summer growing season (May\u2013September), and (c) during the rest of the year (October\u2013April). Monthly biomass heatmaps showing seasonal variability for (d) total zooplankton, (e) dominant crustaceans (copepods and euphausiids), and (f) remaining taxa. (g) Annual sampling effort (%d\u2013%d samples). Panels d\u2013f share a unified color scale shown at the bottom. Dotted white lines in panels d\u2013f indicate the boundaries of the summer growing season.",
+ann_min, ann_max)
+
+cat("\n", safe_wrap_title(Fig1_caption, width = 80), "\n")
+
+# ==================== COMBINED FULL FIGURE (abc over dfg) ====================
+
+ 
+ggsave(here::here("output", "figures", "Fig1_combined.pdf"), combined_full,
+       width = 26, height = 26, units = "cm", device = cairo_pdf)
+
+```
+
+### **1.2** Fig. S1 Temporal Confidence visualization
+
+```{r FigS1_TC, echo=FALSE, message=FALSE, warning=FALSE}
+# Temporal Confidence Spatial Visualization
+# hTC2 (n=33): blue bg + white text | hTC_only (hTC2-hTC=1): yellow text | low_TC: grey bg
+
+
+tc_spatial_data <- shape_data %>%
+  left_join(polygon_centroids_TC %>% 
+              dplyr::select(Name, TC = OSPAR_Temporal_Confidence), 
+            by = "Name") %>%
+  st_transform(polar_crs) %>%
+  filter(!is.na(TC)) %>%
+  mutate(label_category = case_when(
+    Name %in% hTC2_polygons ~ "hTC2",       # TC >= 0.6, n=33
+    Name %in% hTC_polygons  ~ "hTC_only",   # 0.5 <= TC < 0.6, n=1
+    TRUE                    ~ "low_TC"
+  ))
+
+# === VISUALIZATION ===
+tc_colors <- rev(c(
+  "#67001F", "#B2182B", "#D6604D", "#F4A582",
+  "#FDDBC7", "#F7F7F7",
+  "#D1E5F0", "#92C5DE", "#4393C3", "#2166AC", "#053061"
+))
+
+panel_tc <- ggplot() +
+  create_base_map_layer(world_map_polar) +
+  geom_sf(data = tc_spatial_data, aes(fill = TC),
+          color = "white", linewidth = 0.1) +
+  geom_sf_label(data = filter(tc_spatial_data, label_category == "hTC2"),
+                aes(label = Name),
+                size = 4, color = "white", fontface = "bold",
+                fill = "#1E3A8A", label.size = 0.15, 
+                label.padding = unit(0.12, "lines")) +
+  geom_sf_label(data = filter(tc_spatial_data, label_category == "hTC_only"),
+                aes(label = Name),
+                size = 4, color = "#E8C408", fontface = "bold",
+                fill = "#1E3A8A", label.size = 0.15,##CCAA00 #DEBB07
+                label.padding = unit(0.10, "lines")) +
+  geom_sf_label(data = filter(tc_spatial_data, label_category == "low_TC"),
+                aes(label = Name),
+                size = 4, color = "black", fontface = "bold",
+                fill = "#D9D9D9", label.size = 0.15,
+                label.padding = unit(0.10, "lines")) +
+  scale_fill_gradientn(
+    colors = tc_colors,
+    name = "Temporal\nConfidence",
+    limits = c(0, 1),
+    breaks = c(0, 0.25, 0.5, 0.6, 0.75, 1.0),
+    labels = c("0.00", "0.25", "0.50", "0.60*", "0.75", "1.00"),
+    na.value = "gray95",
+    guide = guide_colorbar(barwidth = 0.8, barheight = 12,
+                           title.position = "top", title.hjust = 0.5)
+  ) +
+  coord_sf(crs = polar_crs, expand = FALSE) +
+  theme_void(base_size = 10) +
+  theme(
+    legend.position = "right",
+    legend.title = element_text(size = 10, face = "bold"),
+    legend.text = element_text(size = 9),
+    plot.background = element_rect(fill = "white", color = NA),
+    panel.background = element_rect(fill = "white", color = NA),
+    plot.margin = margin(5, 5, 5, 5)
+  )
+
+print(panel_tc)
+
+FigS1_caption <- sprintf(
+"Supplementary Fig. S1 | Spatial distribution of Temporal Confidence (TC) scores across CPR polygons in the North Atlantic. A total of 34 polygons with TC ≥ 0.6 (blue labels) are included in the main analysis, of which 33 (white labels) are used for the decadal biomass comparison and seasonal timing analysis; C06 (yellow label) is excluded due to insufficient temporal coverage in both the coldest (1958–1970) and warmest (2001–2010) decades. Polygons with TC < 0.6 (grey labels) are excluded from all analyses.")
+
+cat("\n", safe_wrap_title(FigS1_caption, width = 80), "\n")
+
+ggsave(here::here("output", "figures", "FigS1_TC_Assessment.pdf"), plot = panel_tc,
+       width = 9, height = 6, device = cairo_pdf)
+
+rm(tc_spatial_data, panel_tc, tc_colors)
+invisible(gc())
+
+```
+
+## **2 Mann-Kendall test**
+
+### 2.1 Mann-Kendall Calculation
+
+```{r Fig2_MK_Calculation, echo=FALSE, message=FALSE, warning=FALSE}
+# Fig. 2 Mann-Kendall Z-score Calculation (Bedford 2020 Method)
+# Using Kendall::MannKendall with default parameters
+# BH-FDR correction applied per panel (within-figure family)
+
+if(!exists("base_monthly")) stop("Required data not found")
+
+# COLOR SCHEME (based on Z-score)
+Z_COLORS <- c(
+  "Strong decrease" = "#08306B",
+  "Weak decrease"   = "#6BAED6",
+  "Weak increase"   = "#F4A582",
+  "Strong increase" = "#B2182B"
+)
+
+# ==================== STEP 1: Monthly MK with Z-score ====================
+# FDR family = 34 polygons x 12 months = 408 tests per panel
+calculate_monthly_mk_z <- function(data, biomass_col) {
+  data %>%
+    group_by(Name, Month) %>%
+    summarise(biomass = list(.data[[biomass_col]]), .groups = "drop") %>%
+    rowwise() %>%
+    mutate(
+      mk_result = list(calculate_mk_z_bedford(unlist(biomass))),
+      S = mk_result$S,
+      Z = mk_result$Z,
+      tau = mk_result$tau,
+      p_value = mk_result$p_value,
+      z_class = classify_z(Z)
+    ) %>%
+    ungroup() %>%
+    mutate(
+      # BH-FDR within this panel (n = 408 expected for hTC)
+      p_fdr = p.adjust(p_value, method = "BH"),
+      sig_raw = !is.na(p_value) & p_value < 0.05,
+      sig_fdr = !is.na(p_fdr)   & p_fdr   < 0.05,
+      trend_sig = ifelse(sig_raw, "Significant", "Not significant")
+    ) %>%
+    dplyr::select(Name, Month, S, Z, tau, p_value, p_fdr, z_class,
+                  sig_raw, sig_fdr, trend_sig)
+}
+
+mk_monthly_total <- calculate_monthly_mk_z(
+  base_monthly %>% filter(Name %in% hTC_polygons),
+  "Monthly_Mean_Total_Biomass_Filled"
+)
+
+mk_monthly_DC <- calculate_monthly_mk_z(
+  base_monthly %>% filter(Name %in% hTC_polygons),
+  "Monthly_Mean_Copepods_Euphausiids_Biomass_Filled"
+)
+
+mk_monthly_remaining <- calculate_monthly_mk_z(
+  base_monthly %>% filter(Name %in% hTC_polygons),
+  "Monthly_Mean_Others_Biomass_Filled"
+)
+
+# ==================== STEP 2: Annual MK with Z-score ====================
+# FDR family = 34 polygons per panel
+annual_biomass <- base_monthly %>%
+  filter(Name %in% hTC_polygons) %>%
+  group_by(Name, Year) %>%
+  summarise(
+    Log_Total        = mean(Log_Monthly_Total_Biomass_Filled, na.rm = TRUE),
+    Log_DC     = mean(Log_Monthly_Copepods_Euphausiids_Biomass_Filled, na.rm = TRUE),
+    Log_Others       = mean(Log_Monthly_Others_Biomass_Filled, na.rm = TRUE),
+    Total_Biomass    = mean(Monthly_Mean_Total_Biomass_Filled, na.rm = TRUE),
+    DC_Biomass = mean(Monthly_Mean_Copepods_Euphausiids_Biomass_Filled, na.rm = TRUE),
+    Others_Biomass   = mean(Monthly_Mean_Others_Biomass_Filled, na.rm = TRUE),
+    n_months = n(),
+    .groups = "drop"
+  ) %>%
+  filter(n_months >= 6)
+
+calculate_annual_mk_z <- function(data, biomass_col) {
+  data %>%
+    group_by(Name) %>%
+    filter(n() >= 10) %>%
+    arrange(Year) %>%
+    summarise(
+      biomass_ts = list(.data[[biomass_col]]),
+      n_years = n(),
+      .groups = "drop"
+    ) %>%
+    rowwise() %>%
+    mutate(
+      mk_result = list(calculate_mk_z_bedford(unlist(biomass_ts))),
+      S = mk_result$S,
+      Z = mk_result$Z,
+      tau = mk_result$tau,
+      p_value = mk_result$p_value,
+      z_class = classify_z(Z)
+    ) %>%
+    ungroup() %>%
+    mutate(
+      # BH-FDR within this panel (n = 34 expected for hTC)
+      p_fdr = p.adjust(p_value, method = "BH"),
+      sig_raw = !is.na(p_value) & p_value < 0.05,
+      sig_fdr = !is.na(p_fdr)   & p_fdr   < 0.05,
+      trend_sig = ifelse(sig_raw, "Significant", "Not significant")
+    ) %>%
+    dplyr::select(Name, n_years, S, Z, tau, p_value, p_fdr, z_class,
+                  sig_raw, sig_fdr, trend_sig)
+}
+
+mk_annual_total    <- calculate_annual_mk_z(annual_biomass, "Log_Total")
+mk_annual_DC <- calculate_annual_mk_z(annual_biomass, "Log_DC")
+mk_annual_others   <- calculate_annual_mk_z(annual_biomass, "Log_Others")
+
+# ==================== STEP 3: Seasonal MK with Z-score ====================
+# FDR family = 34 polygons per panel (per season per group)
+seasonal_annual_biomass <- base_monthly %>%
+  filter(Name %in% hTC_polygons) %>%
+  mutate(Season = ifelse(Month %in% 5:9, "Growing", "NonGrowing")) %>%
+  group_by(Name, Year, Season) %>%
+  summarise(
+    Log_Total    = mean(Log_Monthly_Total_Biomass_Filled, na.rm = TRUE),
+    Log_DC = mean(Log_Monthly_Copepods_Euphausiids_Biomass_Filled, na.rm = TRUE),
+    Log_Others   = mean(Log_Monthly_Others_Biomass_Filled, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+calculate_seasonal_mk_z <- function(data, biomass_col, season_filter) {
+  data %>%
+    filter(Season == season_filter) %>%
+    group_by(Name) %>%
+    filter(n() >= 10) %>%
+    arrange(Year) %>%
+    summarise(
+      biomass_ts = list(.data[[biomass_col]]),
+      n_years = n(),
+      .groups = "drop"
+    ) %>%
+    rowwise() %>%
+    mutate(
+      mk_result = list(calculate_mk_z_bedford(unlist(biomass_ts))),
+      S = mk_result$S,
+      Z = mk_result$Z,
+      tau = mk_result$tau,
+      p_value = mk_result$p_value,
+      z_class = classify_z(Z),
+      Season = season_filter
+    ) %>%
+    ungroup() %>%
+    mutate(
+      # BH-FDR within this panel (n = 34 polygons per season)
+      p_fdr = p.adjust(p_value, method = "BH"),
+      sig_raw = !is.na(p_value) & p_value < 0.05,
+      sig_fdr = !is.na(p_fdr)   & p_fdr   < 0.05,
+      trend_sig = ifelse(sig_raw, "Significant", "Not significant")
+    ) %>%
+    dplyr::select(Name, Season, n_years, S, Z, tau, p_value, p_fdr, z_class,
+                  sig_raw, sig_fdr, trend_sig)
+}
+
+# Growing season
+mk_seasonal_grow_total    <- calculate_seasonal_mk_z(seasonal_annual_biomass, "Log_Total",    "Growing")
+mk_seasonal_grow_DC <- calculate_seasonal_mk_z(seasonal_annual_biomass, "Log_DC", "Growing")
+mk_seasonal_grow_others   <- calculate_seasonal_mk_z(seasonal_annual_biomass, "Log_Others",   "Growing")
+
+# Non-growing season
+mk_seasonal_nongrow_total    <- calculate_seasonal_mk_z(seasonal_annual_biomass, "Log_Total",    "NonGrowing")
+mk_seasonal_nongrow_DC <- calculate_seasonal_mk_z(seasonal_annual_biomass, "Log_DC", "NonGrowing")
+mk_seasonal_nongrow_others   <- calculate_seasonal_mk_z(seasonal_annual_biomass, "Log_Others",   "NonGrowing")
+
+# Combine seasonal results
+mk_seasonal_total    <- bind_rows(mk_seasonal_grow_total,    mk_seasonal_nongrow_total)
+mk_seasonal_DC <- bind_rows(mk_seasonal_grow_DC, mk_seasonal_nongrow_DC)
+mk_seasonal_others   <- bind_rows(mk_seasonal_grow_others,   mk_seasonal_nongrow_others)
+
+# ==================== STEP 4: Sensitivity summary (raw vs FDR) ====================
+fdr_summary <- bind_rows(
+  data.frame(Panel = "Monthly_Total",     n_raw_sig = sum(mk_monthly_total$sig_raw,     na.rm = TRUE), n_fdr_sig = sum(mk_monthly_total$sig_fdr,     na.rm = TRUE), n_total = nrow(mk_monthly_total)),
+  data.frame(Panel = "Monthly_DC",  n_raw_sig = sum(mk_monthly_DC$sig_raw,  na.rm = TRUE), n_fdr_sig = sum(mk_monthly_DC$sig_fdr,  na.rm = TRUE), n_total = nrow(mk_monthly_DC)),
+  data.frame(Panel = "Monthly_Remaining", n_raw_sig = sum(mk_monthly_remaining$sig_raw, na.rm = TRUE), n_fdr_sig = sum(mk_monthly_remaining$sig_fdr, na.rm = TRUE), n_total = nrow(mk_monthly_remaining)),
+  data.frame(Panel = "Seasonal_Grow_Total",       n_raw_sig = sum(mk_seasonal_grow_total$sig_raw,       na.rm = TRUE), n_fdr_sig = sum(mk_seasonal_grow_total$sig_fdr,       na.rm = TRUE), n_total = nrow(mk_seasonal_grow_total)),
+  data.frame(Panel = "Seasonal_Grow_DC",    n_raw_sig = sum(mk_seasonal_grow_DC$sig_raw,    na.rm = TRUE), n_fdr_sig = sum(mk_seasonal_grow_DC$sig_fdr,    na.rm = TRUE), n_total = nrow(mk_seasonal_grow_DC)),
+  data.frame(Panel = "Seasonal_Grow_Others",      n_raw_sig = sum(mk_seasonal_grow_others$sig_raw,      na.rm = TRUE), n_fdr_sig = sum(mk_seasonal_grow_others$sig_fdr,      na.rm = TRUE), n_total = nrow(mk_seasonal_grow_others)),
+  data.frame(Panel = "Seasonal_NonGrow_Total",    n_raw_sig = sum(mk_seasonal_nongrow_total$sig_raw,    na.rm = TRUE), n_fdr_sig = sum(mk_seasonal_nongrow_total$sig_fdr,    na.rm = TRUE), n_total = nrow(mk_seasonal_nongrow_total)),
+  data.frame(Panel = "Seasonal_NonGrow_DC", n_raw_sig = sum(mk_seasonal_nongrow_DC$sig_raw, na.rm = TRUE), n_fdr_sig = sum(mk_seasonal_nongrow_DC$sig_fdr, na.rm = TRUE), n_total = nrow(mk_seasonal_nongrow_DC)),
+  data.frame(Panel = "Seasonal_NonGrow_Others",   n_raw_sig = sum(mk_seasonal_nongrow_others$sig_raw,   na.rm = TRUE), n_fdr_sig = sum(mk_seasonal_nongrow_others$sig_fdr,   na.rm = TRUE), n_total = nrow(mk_seasonal_nongrow_others))
+) %>%
+  mutate(pct_raw = round(100 * n_raw_sig / n_total, 1),
+         pct_fdr = round(100 * n_fdr_sig / n_total, 1))
+
+
+
+invisible(gc())
+```
+
+### 2.2 Fig. 2
+
+```{r Fig2_MK_Visualization, echo=FALSE, message=FALSE, warning=FALSE}
+# Fig. 2: Z-score Visualization
+# Row 1 (a-c): Monthly heatmaps | Row 2 (d-f): Annual Z spatial
+# Row 3 (g-i): Growing season | Row 4 (j-l): Non-growing season
+
+# ==================== STEP 1: Monthly heatmaps (use Z for color) ====================
+create_heatmap_z <- function(mk_data, title, show_y_axis = TRUE) {
+  mk_data <- mk_data %>%
+    mutate(z_class = factor(z_class, 
+                           levels = c("Strong decrease", "Weak decrease", 
+                                     "Weak increase", "Strong increase")))
+  
+  p <- ggplot(mk_data, aes(x = factor(Month), y = reorder(Name, desc(Name)))) +
+    geom_tile(aes(fill = z_class), color = "white", linewidth = 0.5) +
+scale_fill_manual(values = Z_COLORS, na.value = "grey90", drop = FALSE) +
+    # High significance (p < 0.01): filled black circle with light grey border
+    geom_point(data = filter(mk_data, p_value < 0.01),
+               color = "#D3D3D3", size = 0.9, shape = 21, stroke = 0.5, fill = "black") +
+    # Low significance (0.01 <= p < 0.05): white circle with light grey border
+    geom_point(data = filter(mk_data, p_value >= 0.01 & p_value < 0.05),
+               color = "black", size = 0.8, shape = 21, stroke = 0.5, fill = "#D3D3D3") +
+    scale_x_discrete(labels = c("1"="Jan","2"="","3"="","4"="","5"="May","6"="",
+                                "7"="","8"="","9"="Sep","10"="","11"="","12"=""),
+                     expand = c(0.01, 0.01)) +
+    scale_y_discrete(expand = c(0.01, 0.01)) +
+    labs(x = "Month", title = title) +
+    theme_minimal(base_family = "Arial") +
+    theme(
+      legend.position = "none",
+      plot.title = element_text(size = 10, face = "bold", hjust = 0.5),
+      axis.title.x = element_text(size = 9),
+      axis.title.y = element_blank(),
+      axis.text.x = element_text(size = 8),
+      axis.text.y = if(show_y_axis) element_text(size = 6) else element_blank(),
+      panel.grid = element_blank(),
+      plot.margin = margin(5, 5, 5, 5)
+    )
+  return(p)
+}
+
+heatmap_total <- create_heatmap_z(mk_monthly_total, "Total biomass", TRUE)
+heatmap_DC <- create_heatmap_z(mk_monthly_DC, "Dominant crustaceans", FALSE)
+heatmap_remaining <- create_heatmap_z(mk_monthly_remaining, "Remaining taxa", FALSE)
+
+# ==================== STEP 2: Spatial maps function ====================
+create_spatial_map_z <- function(mk_data, group_label, period_label) {
+  
+  plot_data <- mk_data %>%
+    mutate(z_class = factor(z_class,
+                            levels = c("Strong decrease", "Weak decrease",
+                                      "Weak increase", "Strong increase")))
+  
+  spatial_data <- shape_data_hTC %>%
+    left_join(plot_data, by = "Name")
+  
+  sig_centroids <- spatial_data %>%
+    filter(!is.na(p_value) & p_value <= 0.05) %>%
+    st_centroid()
+  
+  # Two-line title: group name + period
+  title_text <- paste0(group_label, "\n(", period_label, ")")
+  
+  p <- ggplot() +
+    geom_polygon(data = world_map_polar, 
+                 aes(x = x, y = y, group = group),
+                 fill = LAND_COLOR, color = LAND_BORDER, linewidth = 0.08) +
+    geom_sf(data = spatial_data, aes(fill = z_class),
+            color = "white", linewidth = 0.15) +
+    scale_fill_manual(values = Z_COLORS, na.value = "gray95", drop = FALSE) +
+    coord_sf(crs = polar_crs, expand = FALSE) +
+    labs(title = title_text) +
+    theme_void(base_family = "Arial") +
+    theme(
+      legend.position = "none",
+      plot.title = element_text(size = 9, face = "bold", hjust = 0.5, 
+                               margin = margin(b = 2), lineheight = 1.1),
+      plot.margin = margin(2, 2, 2, 2)
+    )
+  
+  # High significance (p < 0.01)
+  sig_high <- spatial_data %>%
+    filter(!is.na(p_value) & p_value < 0.01) %>%
+    st_centroid()
+  
+  # Low significance (0.01 <= p < 0.05)
+  sig_low <- spatial_data %>%
+    filter(!is.na(p_value) & p_value >= 0.01 & p_value < 0.05) %>%
+    st_centroid()
+  
+  # Add high significance markers (black filled with light grey border)
+  if(nrow(sig_high) > 0) {
+    p <- p + geom_sf(data = sig_high, color = "#D3D3D3", 
+                     size = 2, shape = 21, fill = "black", stroke = 0.6, show.legend = FALSE)
+  }
+  
+  # Add low significance markers (white filled with light grey border)
+  if(nrow(sig_low) > 0) {
+    p <- p + geom_sf(data = sig_low, color = "black", 
+                     size = 2.2, shape = 21, fill = "#D3D3D3", stroke = 0.6, show.legend = FALSE)
+  }
+  
+  return(p)
+}
+
+# ==================== STEP 3: Create seasonal spatial maps only ====================
+# NOTE: Annual maps moved to FigS_SST
+
+# Growing season (d-f)
+map_grow_total <- create_spatial_map_z(
+  mk_data = mk_seasonal_total %>% filter(Season == "Growing"), 
+  group_label = "Total biomass", 
+  period_label = "May-Sep")
+
+map_grow_DC <- create_spatial_map_z(
+  mk_data = mk_seasonal_DC %>% filter(Season == "Growing"), 
+  group_label = "Dominant crustaceans", 
+  period_label = "May-Sep")
+
+map_grow_rem <- create_spatial_map_z(
+  mk_data = mk_seasonal_others %>% filter(Season == "Growing"), 
+  group_label = "Remaining taxa", 
+  period_label = "May-Sep")
+
+# Non-growing season (g-i)
+map_nongrow_total <- create_spatial_map_z(
+  mk_data = mk_seasonal_total %>% filter(Season == "NonGrowing"), 
+  group_label = "Total biomass", 
+  period_label = "Oct-Apr")
+
+map_nongrow_DC <- create_spatial_map_z(
+  mk_data = mk_seasonal_DC %>% filter(Season == "NonGrowing"), 
+  group_label = "Dominant crustaceans", 
+  period_label = "Oct-Apr")
+
+map_nongrow_rem <- create_spatial_map_z(
+  mk_data = mk_seasonal_others %>% filter(Season == "NonGrowing"), 
+  group_label = "Remaining taxa", 
+  period_label = "Oct-Apr")
+
+# ==================== STEP 4: Create legend (Bedford 2020 style) ====================
+legend_data <- data.frame(
+  x = 1:4,
+  cat = factor(c("Strong decrease", "Weak decrease", "Weak increase", "Strong increase"),
+               levels = c("Strong decrease", "Weak decrease", "Weak increase", "Strong increase"))
+)
+
+legend_plot <- ggplot(legend_data, aes(x = x, y = 1, fill = cat)) +
+  geom_tile(width = 1, height = 0.3) +
+  scale_fill_manual(values = Z_COLORS, drop = FALSE) +
+  scale_x_continuous(breaks = c(0.5, 1.5, 2.5, 3.5, 4.5), 
+                     labels = c("-4", "-2", "0", "2", "4"),
+                     limits = c(0.5, 4.5), expand = c(0, 0)) +
+  annotate("text", x = 0.2, y = 1, label = "z", 
+           fontface = "italic", size = 3.5, hjust = 1, family = "Arial") +
+  theme_void(base_family = "Arial") +
+  theme(
+    legend.position = "none",
+    axis.text.x = element_text(size = 9, face = "bold"),
+    plot.margin = margin(3, 20, 3, 20)
+  )
+
+
+# ==================== STEP 5: Combine panels ====================
+combined_fig <- (heatmap_total | heatmap_DC | heatmap_remaining) /
+                (map_grow_total | map_grow_DC | map_grow_rem) /
+                (map_nongrow_total | map_nongrow_DC | map_nongrow_rem) /
+                legend_plot +
+  plot_layout(heights = c(2.2, 1, 1, 0.08)) +
+  plot_annotation(tag_levels = list(c('a', 'b', 'c', 
+                                      'd', 'e', 'f', 
+                                      'g', 'h', 'i', ''))) &
+  theme(plot.tag = element_text(size = 12, face = "bold"))
+
+print(combined_fig)
+
+# ==================== STEP 6: Save figure ====================
+ggsave(here::here("output", "figures", "Fig2_MK_Z_Trends_Biomass.pdf"), combined_fig,
+       width = 18, height = 19, units = "cm", device = cairo_pdf)
+
+# ==================== STEP 7: Figure caption ====================
+n_poly <- n_distinct(mk_monthly_total$Name)
+n_sig_annual <- sum(mk_annual_total$p_value <= 0.05, na.rm = TRUE)
+n_sig_grow <- sum(mk_seasonal_total$p_value[mk_seasonal_total$Season == "Growing"] <= 0.05, na.rm = TRUE)
+n_sig_nongrow <- sum(mk_seasonal_total$p_value[mk_seasonal_total$Season == "NonGrowing"] <= 0.05, na.rm = TRUE)
+
+Fig2_caption <- sprintf(
+"Fig. 2 | Seasonal and taxonomic divergence in zooplankton biomass trends across 34 CPR polygons in the North Atlantic (1958–2021). Monthly Mann-Kendall analysis (Z-score) for the biomass of (a) total zooplankton, (b) dominant crustaceans (copepods and euphausiids), and (c) the remaining taxa. Seasonal Mann-Kendall analysis for the growing season (May–September) for (d) total zooplankton, (e) dominant crustaceans, and (f) the remaining taxa, and for the rest of the year (October–April) for (g) total zooplankton, (h) dominant crustaceans, and (i) the remaining taxa. Red indicates positive values, and blue indicates negative values; black filled dots mark statistically significant trends (black: p < 0.01; grey: 0.01 ≤ p < 0.05).")
+
+cat("\n", safe_wrap_title(Fig2_caption, width = 80), "\n")
+
+# ==================== CLEANUP ====================
+rm(heatmap_total, heatmap_DC, heatmap_remaining,
+   map_grow_total, map_grow_DC, map_grow_rem,
+   map_nongrow_total, map_nongrow_DC, map_nongrow_rem,
+   legend_plot, legend_data, combined_fig)
+invisible(gc())
+```
+
+### 2.3 Fig. S2_SST_MKtest finished
+
+```{r FigS2_SST_MKtest, echo=FALSE, message=FALSE, warning=FALSE}
+# Fig. S2: 4 rows x 3 cols = 12 panels (a-l)
+# Row 1 (a-c): Monthly FDR heatmaps - Total | Dominant | Others
+# Row 2 (d-f): SST spatial maps (raw p dots + FDR cross overlay)
+# Row 3 (g-i): FDR seasonal growing season biomass maps
+# Row 4 (j-l): FDR seasonal non-growing season biomass maps
+# Requires: mk_monthly_* and mk_seasonal_* from Fig2_MK_Calculation chunk
+
+if(!exists("base_monthly"))      stop("Required data not found")
+if(!exists("mk_seasonal_total")) stop("Run Fig2_MK_Calculation chunk first")
+if(!exists("mk_monthly_total"))  stop("Run Fig2_MK_Calculation chunk first")
+
+# ==================== STEP 1: SST MK Analysis ====================
+annual_sst <- base_monthly %>%
+  filter(Name %in% hTC_polygons, !is.na(SST_mean)) %>%
+  group_by(Name, Year) %>%
+  summarise(Annual_SST = mean(SST_mean, na.rm = TRUE), .groups = "drop")
+
+mk_sst_annual <- annual_sst %>%
+  group_by(Name) %>% filter(n() >= 10) %>% arrange(Year) %>%
+  summarise(sst_series = list(Annual_SST), n_years = n(), .groups = "drop") %>%
+  rowwise() %>%
+  mutate(
+    mk_result  = list(calculate_mk_z_bedford(unlist(sst_series))),
+    S = mk_result$S, Z = mk_result$Z, tau = mk_result$tau,
+    p_value    = mk_result$p_value, z_class = classify_z(Z)
+  ) %>%
+  ungroup() %>%
+  mutate(
+    p_fdr   = p.adjust(p_value, method = "BH"),
+    sig_raw = !is.na(p_value) & p_value < 0.05,
+    sig_fdr = !is.na(p_fdr)   & p_fdr   < 0.05
+  ) %>%
+  dplyr::select(Name, n_years, S, Z, tau, p_value, p_fdr, z_class, sig_raw, sig_fdr)
+
+seasonal_sst <- base_monthly %>%
+  filter(Name %in% hTC_polygons, !is.na(SST_mean)) %>%
+  mutate(Season = ifelse(Month %in% 5:9, "Growing", "NonGrowing")) %>%
+  group_by(Name, Year, Season) %>%
+  summarise(Seasonal_SST = mean(SST_mean, na.rm = TRUE), .groups = "drop")
+
+calculate_sst_seasonal_mk_z <- function(data, season_filter) {
+  data %>% filter(Season == season_filter) %>%
+    group_by(Name) %>% filter(n() >= 10) %>% arrange(Year) %>%
+    summarise(sst_series = list(Seasonal_SST), n_years = n(), .groups = "drop") %>%
+    rowwise() %>%
+    mutate(
+      mk_result = list(calculate_mk_z_bedford(unlist(sst_series))),
+      S = mk_result$S, Z = mk_result$Z, tau = mk_result$tau,
+      p_value = mk_result$p_value, z_class = classify_z(Z),
+      Season  = season_filter
+    ) %>%
+    ungroup() %>%
+    mutate(
+      p_fdr   = p.adjust(p_value, method = "BH"),
+      sig_raw = !is.na(p_value) & p_value < 0.05,
+      sig_fdr = !is.na(p_fdr)   & p_fdr   < 0.05
+    ) %>%
+    dplyr::select(Name, Season, n_years, S, Z, tau, p_value, p_fdr, z_class, sig_raw, sig_fdr)
+}
+
+mk_sst_grow    <- calculate_sst_seasonal_mk_z(seasonal_sst, "Growing")
+mk_sst_nongrow <- calculate_sst_seasonal_mk_z(seasonal_sst, "NonGrowing")
+
+# ==================== STEP 2: Map functions ====================
+
+# Monthly FDR heatmap: reuse create_heatmap_z but only FDR marker
+create_heatmap_fdr <- function(mk_data, title, show_y_axis = TRUE) {
+  mk_data <- mk_data %>%
+    mutate(z_class = factor(z_class,
+                            levels = c("Strong decrease", "Weak decrease",
+                                       "Weak increase",  "Strong increase")))
+  p <- ggplot(mk_data, aes(x = factor(Month), y = reorder(Name, desc(Name)))) +
+    geom_tile(aes(fill = z_class), color = "white", linewidth = 0.5) +
+    scale_fill_manual(values = Z_COLORS, na.value = "grey90", drop = FALSE) +
+    # FDR-significant: filled black dot only
+    geom_point(data = filter(mk_data, sig_fdr),
+               color = "#D3D3D3", size = 0.9, shape = 21, stroke = 0.5, fill = "black") +
+    scale_x_discrete(labels = c("1"="Jan","2"="","3"="","4"="","5"="May","6"="",
+                                 "7"="","8"="","9"="Sep","10"="","11"="","12"=""),
+                     expand = c(0.01, 0.01)) +
+    scale_y_discrete(expand = c(0.01, 0.01)) +
+    labs(x = "Month", title = title) +
+    theme_minimal(base_family = "Arial") +
+    theme(
+      legend.position = "none",
+      plot.title      = element_text(size = 10, face = "bold", hjust = 0.5),
+      axis.title.x    = element_text(size = 9),
+      axis.title.y    = element_blank(),
+      axis.text.x     = element_text(size = 8),
+      axis.text.y     = if (show_y_axis) element_text(size = 6) else element_blank(),
+      panel.grid      = element_blank(),
+      plot.margin     = margin(5, 5, 5, 5)
+    )
+  return(p)
+}
+
+# SST map: raw p dots + FDR cross overlay
+create_sst_map_fdr <- function(mk_data, group_label, period_label) {
+  plot_data    <- mk_data %>%
+    mutate(z_class = factor(z_class,
+                            levels = c("Strong decrease", "Weak decrease",
+                                       "Weak increase",  "Strong increase")))
+  spatial_data <- shape_data_hTC %>% left_join(plot_data, by = "Name")
+
+  sig_high <- suppressWarnings(
+    spatial_data %>% filter(!is.na(p_value) & p_value < 0.01) %>% st_centroid())
+  sig_low  <- suppressWarnings(
+    spatial_data %>% filter(!is.na(p_value) & p_value >= 0.01 & p_value < 0.05) %>% st_centroid())
+  sig_fdr_pts <- suppressWarnings(
+    spatial_data %>% filter(!is.na(sig_fdr) & sig_fdr) %>% st_centroid())
+
+  p <- ggplot() +
+    geom_polygon(data = world_map_polar, aes(x = x, y = y, group = group),
+                 fill = LAND_COLOR, color = LAND_BORDER, linewidth = 0.08) +
+    geom_sf(data = spatial_data, aes(fill = z_class), color = "white", linewidth = 0.15) +
+    scale_fill_manual(values = Z_COLORS, na.value = "gray95", drop = FALSE) +
+    coord_sf(crs = polar_crs, expand = FALSE) +
+    labs(title = paste0(group_label, "\n(", period_label, ")")) +
+    theme_void(base_family = "Arial") +
+    theme(legend.position = "none",
+          plot.title = element_text(size = 9, face = "bold", hjust = 0.5,
+                                    margin = margin(b = 2), lineheight = 1.1),
+          plot.margin = margin(2, 2, 2, 2))
+
+  # Raw p dots (drawn first, underneath)
+  if (nrow(sig_high) > 0)
+    p <- p + geom_sf(data = sig_high, color = "#D3D3D3", size = 2,
+                     shape = 21, fill = "black", stroke = 0.6, show.legend = FALSE)
+  if (nrow(sig_low) > 0)
+    p <- p + geom_sf(data = sig_low, color = "black", size = 2.2,
+                     shape = 21, fill = "#D3D3D3", stroke = 0.6, show.legend = FALSE)
+  # FDR cross on top (white cross, size slightly larger than dots)
+  if (nrow(sig_fdr_pts) > 0)
+    p <- p + geom_sf(data = sig_fdr_pts, shape = 3, size = 1.7, stroke = 0.9,
+                     color = "#404040", show.legend = FALSE)
+  return(p)
+}
+
+# FDR biomass map: filled black dot = FDR-significant only
+create_fdr_map <- function(mk_data, group_label, period_label) {
+  plot_data    <- mk_data %>%
+    mutate(z_class = factor(z_class,
+                            levels = c("Strong decrease", "Weak decrease",
+                                       "Weak increase",  "Strong increase")))
+  spatial_data <- shape_data_hTC %>% left_join(plot_data, by = "Name")
+  sig_fdr      <- suppressWarnings(
+    spatial_data %>% filter(!is.na(sig_fdr) & sig_fdr) %>% st_centroid())
+
+  p <- ggplot() +
+    geom_polygon(data = world_map_polar, aes(x = x, y = y, group = group),
+                 fill = LAND_COLOR, color = LAND_BORDER, linewidth = 0.08) +
+    geom_sf(data = spatial_data, aes(fill = z_class), color = "white", linewidth = 0.15) +
+    scale_fill_manual(values = Z_COLORS, na.value = "gray95", drop = FALSE) +
+    coord_sf(crs = polar_crs, expand = FALSE) +
+    labs(title = paste0(group_label, "\n(", period_label, ")")) +
+    theme_void(base_family = "Arial") +
+    theme(legend.position = "none",
+          plot.title = element_text(size = 9, face = "bold", hjust = 0.5,
+                                    margin = margin(b = 2), lineheight = 1.1),
+          plot.margin = margin(2, 2, 2, 2))
+  if (nrow(sig_fdr) > 0)
+    p <- p + geom_sf(data = sig_fdr, color = "#D3D3D3", size = 2,
+                     shape = 21, fill = "black", stroke = 0.6, show.legend = FALSE)
+  return(p)
+}
+
+# ==================== STEP 3: Build all panels ====================
+# Row 1: Monthly FDR heatmaps (a-c)
+heatmap_fdr_total    <- create_heatmap_fdr(mk_monthly_total,     "Total biomass (FDR)",        TRUE)
+heatmap_fdr_DC <- create_heatmap_fdr(mk_monthly_DC,  "Dominant crustaceans (FDR)", FALSE)
+heatmap_fdr_remain   <- create_heatmap_fdr(mk_monthly_remaining, "Remaining taxa (FDR)",       FALSE)
+
+# Row 2: SST maps with raw p + FDR cross (d-f)
+map_sst_annual  <- create_sst_map_fdr(mk_sst_annual,  "SST", "Annual")
+map_sst_grow    <- create_sst_map_fdr(mk_sst_grow,    "SST", "May-Sep")
+map_sst_nongrow <- create_sst_map_fdr(mk_sst_nongrow, "SST", "Oct-Apr")
+
+# Row 3: FDR growing season biomass (g-i)
+map_fdr_grow_total <- create_fdr_map(
+  mk_seasonal_total    %>% filter(Season == "Growing"), "Total biomass",        "May-Sep (FDR)")
+map_fdr_grow_DC   <- create_fdr_map(
+  mk_seasonal_DC %>% filter(Season == "Growing"), "Dominant crustaceans", "May-Sep (FDR)")
+map_fdr_grow_rem   <- create_fdr_map(
+  mk_seasonal_others   %>% filter(Season == "Growing"), "Remaining taxa",       "May-Sep (FDR)")
+
+# Row 4: FDR non-growing season biomass (j-l)
+map_fdr_ng_total <- create_fdr_map(
+  mk_seasonal_total    %>% filter(Season == "NonGrowing"), "Total biomass",        "Oct-Apr (FDR)")
+map_fdr_ng_DC   <- create_fdr_map(
+  mk_seasonal_DC %>% filter(Season == "NonGrowing"), "Dominant crustaceans", "Oct-Apr (FDR)")
+map_fdr_ng_rem   <- create_fdr_map(
+  mk_seasonal_others   %>% filter(Season == "NonGrowing"), "Remaining taxa",       "Oct-Apr (FDR)")
+
+# ==================== STEP 4: Legend ====================
+legend_data <- data.frame(
+  x = 1:4,
+  cat = factor(c("Strong decrease", "Weak decrease", "Weak increase", "Strong increase"),
+               levels = c("Strong decrease", "Weak decrease", "Weak increase", "Strong increase"))
+)
+legend_plot <- ggplot(legend_data, aes(x = x, y = 1, fill = cat)) +
+  geom_tile(width = 1, height = 0.15) +
+  scale_fill_manual(values = Z_COLORS, drop = FALSE) +
+  scale_x_continuous(breaks = c(0.5, 1.5, 2.5, 3.5, 4.5),
+                     labels = c("-4", "-2", "0", "2", "4"),
+                     limits = c(0.5, 4.5), expand = c(0, 0),
+                     name = expression(italic(Z))) +
+  theme_void(base_family = "Arial") +
+  theme(legend.position = "none",
+        axis.title.x = element_text(size = 9, face = "italic",
+                                    margin = margin(r = 5), family = "Arial", hjust = 0),
+        axis.text.x  = element_text(size = 9, family = "Arial"),
+        plot.margin  = margin(3, 20, 3, 10))
+
+# ==================== STEP 5: Combine (4 rows) ====================
+combined_fig <-
+  (heatmap_fdr_total | heatmap_fdr_DC | heatmap_fdr_remain) /
+  (map_sst_annual    | map_sst_grow         | map_sst_nongrow) /
+  (map_fdr_grow_total | map_fdr_grow_DC    | map_fdr_grow_rem) /
+  (map_fdr_ng_total   | map_fdr_ng_DC      | map_fdr_ng_rem) /
+  legend_plot +
+  plot_layout(heights = c(2.2, 1, 1, 1, 0.1)) +
+  plot_annotation(tag_levels = list(c('a','b','c','d','e','f','g','h','i','j','k','l',''))) &
+  theme(plot.tag = element_text(size = 12, face = "bold"))
+
+print(combined_fig)
+
+# ==================== STEP 6: Save ====================
+ggsave(here::here("output", "figures", "FigS2_SST_FDR_MK_Z.pdf"), combined_fig,
+       width = 18, height = 26, units = "cm", device = cairo_pdf)
+
+# ==================== STEP 7: Caption ====================
+n_poly <- length(hTC_polygons)
+FigS2_caption <- sprintf(
+"Supplementary Fig. S2 | Benjamini-Hochberg false discovery rate (BH-FDR) corrected
+Mann-Kendall Z-score trends across %d CPR polygons in the North Atlantic (1958-2021).
+(a-c) Monthly FDR-corrected biomass trends for total zooplankton, dominant crustaceans,
+and remaining taxa; filled black dots indicate FDR-significant trends (q < 0.05; family
+n = 408 polygon-month tests per panel). (d-f) SST trends for annual mean, growing season
+(May-Sep), and rest of year (Oct-Apr); filled dots mark raw-significant trends (black:
+p < 0.01; grey: 0.01 <= p < 0.05); white crosses indicate additional FDR significance
+(q < 0.05; family n = 34 per panel). (g-i) FDR-corrected seasonal biomass trends during
+the growing season (May-Sep) for total zooplankton, dominant crustaceans, and remaining
+taxa. (j-l) As (g-i) but for the rest of the year (Oct-Apr). Red: positive Z-score
+(increasing trend); blue: negative Z-score (decreasing trend).",
+n_poly)
+
+cat("\n", safe_wrap_title(FigS2_caption, width = 80), "\n")
+
+# ==================== CLEANUP ====================
+rm(annual_sst, seasonal_sst, mk_sst_annual, mk_sst_grow, mk_sst_nongrow,
+   heatmap_fdr_total, heatmap_fdr_DC, heatmap_fdr_remain,
+   map_sst_annual, map_sst_grow, map_sst_nongrow,
+   map_fdr_grow_total, map_fdr_grow_DC, map_fdr_grow_rem,
+   map_fdr_ng_total, map_fdr_ng_DC, map_fdr_ng_rem,
+   legend_plot, legend_data, combined_fig)
+invisible(gc())
+
+```
+
+## 3 Long-term & seasonality
+
+### 3.1 Monthly_Year Calculation
+
+```{r MonthlyYear_Cal, message=FALSE, warning=FALSE, include=FALSE}
+# Fig. 3 data preparation and Table S1/S2 calculation
+# Outputs: Table S1 (biomass-SST correlations), Table S2 (biomass decadal changes)
+
+# ==================== 1. MONTHLY DATA AGGREGATION ====================
+# All hTC polygons (34): used for Fig. 3 row 1 (a-d)
+fig3_monthly_by_decade <- base_monthly %>%
+  group_by(Decade, Month) %>%
+  summarise(
+    Mean_Total = mean(Monthly_Mean_Total_Biomass_Filled, na.rm = TRUE),
+    Mean_DC   = mean(Monthly_Mean_Copepods_Euphausiids_Biomass_Filled, na.rm = TRUE),
+    Mean_Other = mean(Monthly_Mean_Others_Biomass_Filled, na.rm = TRUE),
+    Mean_SST   = mean(SST_mean, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# hTC2 polygons only: used for Fig. 3 row 2 (e-h) and Table S1
+fig3_monthly_by_decade_htc2 <- base_monthly %>%
+  filter(Name %in% hTC2_polygons) %>%
+  group_by(Decade, Month) %>%
+  summarise(
+    Mean_Total = mean(Monthly_Mean_Total_Biomass_Filled, na.rm = TRUE),
+    Mean_DC   = mean(Monthly_Mean_Copepods_Euphausiids_Biomass_Filled, na.rm = TRUE),
+    Mean_Other = mean(Monthly_Mean_Others_Biomass_Filled, na.rm = TRUE),
+    Mean_SST   = mean(SST_mean, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# Overall monthly mean ± SE across all hTC polygons (for Fig. S3)
+fig3_monthly_overall <- base_monthly %>%
+  group_by(Month) %>%
+  summarise(
+    Mean_Total = mean(Monthly_Mean_Total_Biomass_Filled, na.rm = TRUE),
+    SE_Total   = sd(Monthly_Mean_Total_Biomass_Filled,   na.rm = TRUE) / sqrt(n()),
+    Mean_DC   = mean(Monthly_Mean_Copepods_Euphausiids_Biomass_Filled, na.rm = TRUE),
+    SE_DC     = sd(Monthly_Mean_Copepods_Euphausiids_Biomass_Filled,   na.rm = TRUE) / sqrt(n()),
+    Mean_Other = mean(Monthly_Mean_Others_Biomass_Filled, na.rm = TRUE),
+    SE_Other   = sd(Monthly_Mean_Others_Biomass_Filled,   na.rm = TRUE) / sqrt(n()),
+    Mean_SST   = mean(SST_mean, na.rm = TRUE),
+    SE_SST     = sd(SST_mean,   na.rm = TRUE) / sqrt(n()),
+    .groups = "drop"
+  )
+
+# ==================== 2. DECADAL STATISTICS (hTC, ~34 polygons) ====================
+total_annual  <- calc_decadal_stats(base_monthly, "Monthly_Mean_Total_Biomass_Filled",
+                                    decade_labels_vec = decade_labels, decade_midpoints_vec = decade_midpoints)
+total_grow    <- calc_decadal_stats(base_monthly, "Monthly_Mean_Total_Biomass_Filled", "grow",
+                                    decade_labels, decade_midpoints)
+total_nongrow <- calc_decadal_stats(base_monthly, "Monthly_Mean_Total_Biomass_Filled", "nongrow",
+                                    decade_labels, decade_midpoints)
+
+DC_annual    <- calc_decadal_stats(base_monthly, "Monthly_Mean_Copepods_Euphausiids_Biomass_Filled",
+                                    decade_labels_vec = decade_labels, decade_midpoints_vec = decade_midpoints)
+DC_grow      <- calc_decadal_stats(base_monthly, "Monthly_Mean_Copepods_Euphausiids_Biomass_Filled", "grow",
+                                    decade_labels, decade_midpoints)
+DC_nongrow   <- calc_decadal_stats(base_monthly, "Monthly_Mean_Copepods_Euphausiids_Biomass_Filled", "nongrow",
+                                    decade_labels, decade_midpoints)
+
+other_annual  <- calc_decadal_stats(base_monthly, "Monthly_Mean_Others_Biomass_Filled",
+                                    decade_labels_vec = decade_labels, decade_midpoints_vec = decade_midpoints)
+other_grow    <- calc_decadal_stats(base_monthly, "Monthly_Mean_Others_Biomass_Filled", "grow",
+                                    decade_labels, decade_midpoints)
+other_nongrow <- calc_decadal_stats(base_monthly, "Monthly_Mean_Others_Biomass_Filled", "nongrow",
+                                    decade_labels, decade_midpoints)
+
+sst_annual    <- calc_decadal_stats(base_monthly, "SST_mean",
+                                    decade_labels_vec = decade_labels, decade_midpoints_vec = decade_midpoints)
+sst_grow      <- calc_decadal_stats(base_monthly, "SST_mean", "grow",
+                                    decade_labels, decade_midpoints)
+sst_nongrow   <- calc_decadal_stats(base_monthly, "SST_mean", "nongrow",
+                                    decade_labels, decade_midpoints)
+
+# ==================== 3. SHADING COORDINATES (shared across Fig. 3 panels) ====================
+shade_grow    <- data.frame(xmin = 4.5,  xmax = 9.5,  ymin = -Inf, ymax = Inf)
+shade_coldest <- data.frame(xmin = 1958, xmax = 1970, ymin = -Inf, ymax = Inf)
+shade_warmest <- data.frame(xmin = 2001, xmax = 2010, ymin = -Inf, ymax = Inf)
+
+abc_max  <- max(c(
+  max(fig3_monthly_overall$Mean_Total + fig3_monthly_overall$SE_Total, na.rm = TRUE),
+  max(fig3_monthly_overall$Mean_DC   + fig3_monthly_overall$SE_DC,   na.rm = TRUE),
+  max(fig3_monthly_overall$Mean_Other + fig3_monthly_overall$SE_Other, na.rm = TRUE)
+), na.rm = TRUE)
+abc_ylim <- c(0, abc_max * 1.4)
+
+# ==================== 4. TABLE S2: DECADAL BIOMASS CHANGES (hTC2, 33 polygons) ====================
+# Coldest decade (1958-1970) vs. warmest decade (2001-2010); C06 excluded (insufficient coldest coverage)
+base_htc2 <- base_monthly %>% filter(Name %in% hTC2_polygons)
+
+tableS2_total <- rbind(
+  get_tableS1_row(base_htc2, "Monthly_Mean_Total_Biomass_Filled", "Growing season (May-Sep)", season_filter = "grow"),
+  get_tableS1_row(base_htc2, "Monthly_Mean_Total_Biomass_Filled", "Rest of the year",         season_filter = "nongrow"),
+  get_tableS1_row(base_htc2, "Monthly_Mean_Total_Biomass_Filled", "Annual mean")
+) %>% mutate(Variable = "Total biomass", .before = 1)
+
+tableS2_DC <- rbind(
+  get_tableS1_row(base_htc2, "Monthly_Mean_Copepods_Euphausiids_Biomass_Filled", "Growing season (May-Sep)", season_filter = "grow"),
+  get_tableS1_row(base_htc2, "Monthly_Mean_Copepods_Euphausiids_Biomass_Filled", "Rest of the year",         season_filter = "nongrow"),
+  get_tableS1_row(base_htc2, "Monthly_Mean_Copepods_Euphausiids_Biomass_Filled", "Annual mean")
+) %>% mutate(Variable = "Dominant crustaceans", .before = 1)
+
+tableS2_other <- rbind(
+  get_tableS1_row(base_htc2, "Monthly_Mean_Others_Biomass_Filled", "Growing season (May-Sep)", season_filter = "grow"),
+  get_tableS1_row(base_htc2, "Monthly_Mean_Others_Biomass_Filled", "Rest of the year",         season_filter = "nongrow"),
+  get_tableS1_row(base_htc2, "Monthly_Mean_Others_Biomass_Filled", "Annual mean")
+) %>% mutate(Variable = "Remaining taxa", .before = 1)
+
+tableS2_sst <- rbind(
+  get_tableS1_row(base_htc2, "SST_mean", "Growing season (May-Sep)", season_filter = "grow"),
+  get_tableS1_row(base_htc2, "SST_mean", "Rest of the year",         season_filter = "nongrow"),
+  get_tableS1_row(base_htc2, "SST_mean", "Annual mean")
+) %>% mutate(Variable = "SST", .before = 1)
+
+tableS2 <- bind_rows(tableS2_total, tableS2_DC, tableS2_other, tableS2_sst) %>%
+  mutate(Sig_Warm_Cold = case_when(
+    is.na(p_Warm_vs_Cold)  ~ "",
+    p_Warm_vs_Cold < 0.001 ~ "***",
+    p_Warm_vs_Cold < 0.01  ~ "**",
+    p_Warm_vs_Cold < 0.05  ~ "*",
+    TRUE                   ~ ""
+  ))
+
+# ==================== 5. TABLE S1: BIOMASS-SST CORRELATIONS (hTC, 34 polygons) ====================
+# Modified Chelton method (Pyper & Peterman 1998) to account for temporal autocorrelation
+seasonal_means <- base_monthly %>%
+  group_by(Year, Season) %>%
+  summarise(SST    = mean(SST_mean, na.rm = TRUE),
+            Total  = mean(Monthly_Mean_Total_Biomass_Filled, na.rm = TRUE),
+            DC     = mean(Monthly_Mean_Copepods_Euphausiids_Biomass_Filled, na.rm = TRUE),
+            Others = mean(Monthly_Mean_Others_Biomass_Filled, na.rm = TRUE),
+            .groups = "drop")
+
+annual_means <- base_monthly %>%
+  group_by(Year) %>%
+  summarise(SST_Annual    = mean(SST_mean, na.rm = TRUE),
+            Total_Annual  = mean(Monthly_Mean_Total_Biomass_Filled, na.rm = TRUE),
+            DC_Annual     = mean(Monthly_Mean_Copepods_Euphausiids_Biomass_Filled, na.rm = TRUE),
+            Others_Annual = mean(Monthly_Mean_Others_Biomass_Filled, na.rm = TRUE),
+            .groups = "drop") %>%
+  arrange(Year)
+
+grow_means    <- seasonal_means %>% filter(Season == "grow")    %>% arrange(Year)
+nongrow_means <- seasonal_means %>% filter(Season == "nongrow") %>% arrange(Year)
+
+cor_results_list <- list()
+for (season_label in c("Annual", "Growing season (May-Sep)", "Rest of the year")) {
+  if (season_label == "Annual") {
+    sst_src <- annual_means$SST_Annual
+    bio_src <- list(Total = annual_means$Total_Annual,
+                    DC    = annual_means$DC_Annual,
+                    Others = annual_means$Others_Annual)
+  } else if (season_label == "Growing season (May-Sep)") {
+    sst_src <- grow_means$SST
+    bio_src <- list(Total = grow_means$Total, DC = grow_means$DC, Others = grow_means$Others)
+  } else {
+    sst_src <- nongrow_means$SST
+    bio_src <- list(Total = nongrow_means$Total, DC = nongrow_means$DC, Others = nongrow_means$Others)
+  }
+  for (grp in names(bio_src)) {
+    result <- mod_glover_chelton(sst_src, bio_src[[grp]])
+    cor_results_list[[length(cor_results_list) + 1]] <- data.frame(
+      Variable    = case_when(
+        grp == "Total"  ~ "Total biomass (\u00b5g C m\u207b\u00b3)",
+        grp == "DC"     ~ "Dominant crustaceans (\u00b5g C m\u207b\u00b3)",
+        grp == "Others" ~ "Remaining taxa (\u00b5g C m\u207b\u00b3)"
+      ),
+      Season      = season_label,
+      N           = result$N,
+      Pearson_r   = round(result$rho, 4),
+      Ne          = round(result$Ne, 1),
+      p_original  = round(result$p_original, 4),
+      p_corrected = round(result$p_corrected, 4),
+      stringsAsFactors = FALSE)
+  }
+}
+
+tableS1 <- bind_rows(cor_results_list) %>%
+  mutate(Sig_corrected = case_when(
+    p_corrected < 0.001 ~ "***",
+    p_corrected < 0.01  ~ "**",
+    p_corrected < 0.05  ~ "*",
+    TRUE                ~ "ns"
+  )) %>%
+  dplyr::select(Variable, Season, Pearson_r, Ne, p_corrected, Sig_corrected) %>%
+  mutate(
+    Variable = factor(Variable, levels = c(
+      "Total biomass (µg C m⁻³)",
+      "Dominant crustaceans (µg C m⁻³)",
+      "Remaining taxa (µg C m⁻³)"
+    )),
+    Season = factor(Season, levels = c("Annual", "Growing season (May-Sep)", "Rest of the year"))
+  ) %>%
+  arrange(Variable, Season) %>%
+  mutate(Variable = as.character(Variable), Season = as.character(Season))
+
+# ==================== 6. EXPORT ====================
+write.csv(tableS1, here::here("output", "tables", "TableS1_Biomass_SST_Correlations.csv"),   row.names = FALSE)
+write.csv(tableS2, here::here("output", "tables", "TableS2_Decadal_Biomass_Changes.csv"),    row.names = FALSE)
+
+# Cleanup
+rm(tableS2_total, tableS2_DC, tableS2_other, tableS2_sst,
+   base_htc2,
+   annual_means, seasonal_means, grow_means, nongrow_means, cor_results_list)
+invisible(gc())
+
+```
+
+### 3.2 **Phenology metrics** calculation
+
+```{r CPB_Calculation, message=FALSE, warning=FALSE, include=FALSE}
+# Cumulative Percentage Biomass (CPB) Phenology Analysis
+# Calculate duration, amplitude, COG, and peak timing for three zooplankton groups
+# Compare changes across three target decades: first (1958-1970), warmest (2001-2010), last (2011-2021)
+
+# ========== STEP 1: Verify required data ==========
+if(!exists("base_monthly") || !exists("hTC2_polygons")) {
+  stop("Required data not found. Please run previous chunks first.")
+}
+
+# ========== STEP 2: Filter for consistently sampled areas ==========
+base_monthly_hTC2 <- base_monthly %>%
+  filter(Name %in% hTC2_polygons)
+
+cat("\n=== CONSISTENTLY SAMPLED AREAS (n_adequate_years >= 60) ===\n")
+cat("Number of polygons:", length(hTC2_polygons), "\n")
+cat("Polygons:", paste(hTC2_polygons, collapse = ", "), "\n\n")
+
+# ========== STEP 3: Calculate decadal-monthly means for three groups ==========
+# Aggregate polygon-year-month data to polygon-decade-month averages
+decadal_monthly_three_groups <- base_monthly_hTC2 %>%
+  filter(!is.na(Monthly_Mean_Total_Biomass_Filled),
+         !is.na(Monthly_Mean_Copepods_Euphausiids_Biomass_Filled),
+         !is.na(Monthly_Mean_Others_Biomass_Filled)) %>%
+  group_by(Name, Decade, Month) %>%
+  summarise(
+    # Total biomass
+    decade_monthly_total = mean(Monthly_Mean_Total_Biomass_Filled, na.rm = TRUE),
+    # Key group (Copepods + Euphausiids)
+    decade_monthly_DC = mean(Monthly_Mean_Copepods_Euphausiids_Biomass_Filled, na.rm = TRUE),
+    # Remaining taxa (Others)
+    decade_monthly_others = mean(Monthly_Mean_Others_Biomass_Filled, na.rm = TRUE),
+    n_years = n_distinct(Year),
+    .groups = "drop"
+  ) %>%
+  filter(n_years >= 1)
+
+cat("Decadal-monthly aggregation completed:\n")
+cat("  Records:", nrow(decadal_monthly_three_groups), "\n")
+cat("  Polygon-decades:", n_distinct(paste(decadal_monthly_three_groups$Name, 
+                                           decadal_monthly_three_groups$Decade)), "\n\n")
+
+# ========== STEP 4: Calculate decadal environmental means ==========
+decadal_env_means <- base_monthly_hTC2 %>%
+  filter(!is.na(SST_mean)) %>%
+  group_by(Decade) %>%
+  summarise(
+    Mean_SST = mean(SST_mean, na.rm = TRUE),
+    SD_SST = sd(SST_mean, na.rm = TRUE),
+    n_observations = n(),
+    .groups = "drop"
+  ) %>%
+  mutate(Decade_Midpoint = get_decade_midpoint(Decade))
+
+# ========== STEP 5: Define three target decades for comparison ==========
+first_decade <- "1958-1970"
+warmest_decade <- "2001-2010"   # Warmest period reference
+last_decade <- "2011-2021"
+
+cat("Target decades:\n")
+cat("  First:   ", first_decade, " (baseline)\n")
+cat("  Warmest: ", warmest_decade, " (warmest period overlay)\n")
+cat("  Last:    ", last_decade, " (recent period)\n\n")
+
+# ========== STEP 6: Apply CPB calculation for all three groups ==========
+
+# Group 1: Total zooplankton
+polygon_decade_cpb_total <- decadal_monthly_three_groups %>%
+  group_by(Name, Decade) %>%
+  arrange(Month) %>%
+  summarise(
+    n_months = n(),
+    cpb_metrics = list(calculate_cpb(decade_monthly_total, Month)),
+    .groups = "drop"
+  ) %>%
+  unnest_wider(cpb_metrics) %>%
+  mutate(Group = "Total")
+
+# Group 2: Copepods + Euphausiids (Dominant crustaceans)
+polygon_decade_cpb_DC <- decadal_monthly_three_groups %>%
+  group_by(Name, Decade) %>%
+  arrange(Month) %>%
+  summarise(
+    n_months = n(),
+    cpb_metrics = list(calculate_cpb(decade_monthly_DC, Month)),
+    .groups = "drop"
+  ) %>%
+  unnest_wider(cpb_metrics) %>%
+  mutate(Group = "Copepods+Euphausiids")
+
+# Group 3: Others (remaining taxa)
+polygon_decade_cpb_others <- decadal_monthly_three_groups %>%
+  group_by(Name, Decade) %>%
+  arrange(Month) %>%
+  summarise(
+    n_months = n(),
+    cpb_metrics = list(calculate_cpb(decade_monthly_others, Month)),
+    .groups = "drop"
+  ) %>%
+  unnest_wider(cpb_metrics) %>%
+  mutate(Group = "Others")
+
+# Combine all three groups
+polygon_decade_cpb_three_groups <- bind_rows(
+  polygon_decade_cpb_total,
+  polygon_decade_cpb_DC,
+  polygon_decade_cpb_others
+) %>%
+  mutate(
+    # Convert CPB days to months for interpretation (1-12 scale)
+    CPB25_month = 1 + (CPB25 - 1) * (11/364),
+    CPB50_month = 1 + (CPB50 - 1) * (11/364),
+    CPB75_month = 1 + (CPB75 - 1) * (11/364)
+  )
+
+cat("✓ CPB metrics calculated for", 
+    length(unique(polygon_decade_cpb_three_groups$Name)), "polygons,",
+    length(unique(polygon_decade_cpb_three_groups$Decade)), "decades,",
+    length(unique(polygon_decade_cpb_three_groups$Group)), "groups\n")
+
+# ========== STEP 7: Calculate summary statistics by decade ==========
+decade_cpb_summary_three_groups <- polygon_decade_cpb_three_groups %>%
+  group_by(Group, Decade) %>%
+  summarise(
+    n_polygons = n(),
+    # CPB percentiles (days in uniform 1-365 scale)
+    median_CPB25 = median(CPB25, na.rm = TRUE),
+    median_CPB50 = median(CPB50, na.rm = TRUE),
+    median_CPB75 = median(CPB75, na.rm = TRUE),
+    # CPB percentiles (months for interpretation)
+    median_CPB25_month = median(CPB25_month, na.rm = TRUE),
+    median_CPB50_month = median(CPB50_month, na.rm = TRUE),
+    median_CPB75_month = median(CPB75_month, na.rm = TRUE),
+    # Core phenology metrics
+    median_COG = median(COG, na.rm = TRUE),
+    median_duration = median(duration, na.rm = TRUE),
+    median_amplitude = median(amplitude, na.rm = TRUE),
+    median_peak_month = median(peak_month, na.rm = TRUE),
+    median_min_month = median(min_month, na.rm = TRUE),
+    median_seasonal_diff = median(seasonal_difference, na.rm = TRUE),
+    # Seasonal biomass totals
+    median_grow_biomass = median(grow_total_biomass, na.rm = TRUE),
+    median_nongrow_biomass = median(nongrow_total_biomass, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    Decade_Midpoint = get_decade_midpoint(Decade)
+  )
+
+# ========== STEP 8: Calculate polygon fill data (last vs first) ==========
+cpb_fill <- polygon_decade_cpb_three_groups %>%
+  filter(Decade %in% c(first_decade, last_decade)) %>%
+  mutate(Decade_clean = gsub("-", "_", Decade)) %>%
+  pivot_wider(
+    id_cols = c(Name, Group),
+    names_from = Decade_clean,
+    values_from = c(duration, amplitude, COG, peak_month, 
+                    grow_total_biomass, nongrow_total_biomass),
+    names_sep = "_"
+  )
+
+# Create change calculations
+first_clean <- gsub("-", "_", first_decade)
+last_clean <- gsub("-", "_", last_decade)
+
+polygon_fill_data <- cpb_fill %>%
+  mutate(
+    # Duration change (days)
+    duration_change = .data[[paste0("duration_", last_clean)]] - 
+                      .data[[paste0("duration_", first_clean)]],
+    
+    # Amplitude changes
+    amplitude_change = .data[[paste0("amplitude_", last_clean)]] - 
+                       .data[[paste0("amplitude_", first_clean)]],
+    amplitude_pct_change = (amplitude_change / 
+                           .data[[paste0("amplitude_", first_clean)]]) * 100,
+    
+    # COG change (months)
+    COG_change = .data[[paste0("COG_", last_clean)]] - 
+                 .data[[paste0("COG_", first_clean)]],
+    
+    # Peak month change
+    peak_month_change = .data[[paste0("peak_month_", last_clean)]] - 
+                        .data[[paste0("peak_month_", first_clean)]],
+    
+    # Growing season proportion
+    grow_prop_first = .data[[paste0("grow_total_biomass_", first_clean)]] / 
+                      (.data[[paste0("grow_total_biomass_", first_clean)]] + 
+                       .data[[paste0("nongrow_total_biomass_", first_clean)]]) * 100,
+    grow_prop_last = .data[[paste0("grow_total_biomass_", last_clean)]] / 
+                     (.data[[paste0("grow_total_biomass_", last_clean)]] + 
+                      .data[[paste0("nongrow_total_biomass_", last_clean)]]) * 100,
+    grow_prop_change = grow_prop_last - grow_prop_first,
+    
+    # Growing season biomass changes
+    grow_biomass_change = .data[[paste0("grow_total_biomass_", last_clean)]] - 
+                          .data[[paste0("grow_total_biomass_", first_clean)]],
+    grow_biomass_pct_change = (grow_biomass_change / 
+                               .data[[paste0("grow_total_biomass_", first_clean)]]) * 100,
+    
+    # Non-growing season biomass changes
+    nongrow_biomass_change = .data[[paste0("nongrow_total_biomass_", last_clean)]] - 
+                             .data[[paste0("nongrow_total_biomass_", first_clean)]],
+    nongrow_biomass_pct_change = (nongrow_biomass_change / 
+                                  .data[[paste0("nongrow_total_biomass_", first_clean)]]) * 100
+  ) %>%
+  # Create bins for spatial visualization
+  mutate(
+    # Duration bins (7-level)
+    duration_bin = case_when(
+      duration_change <= -60 ~ "Over 60d decrease",
+      duration_change > -60 & duration_change <= -30 ~ "30-60d decrease",
+      duration_change > -30 & duration_change < -5 ~ "5-30d decrease",
+      duration_change >= -5 & duration_change <= 5 ~ "Less than 5d change",
+      duration_change > 5 & duration_change <= 30 ~ "5-30d increase",
+      duration_change > 30 & duration_change <= 60 ~ "30-60d increase",
+      duration_change > 60 ~ "Over 60d increase"
+    ),
+    duration_bin = factor(duration_bin, levels = c(
+      "Over 60d decrease", "30-60d decrease", "5-30d decrease", 
+      "Less than 5d change",
+      "5-30d increase", "30-60d increase", "Over 60d increase"
+    )),
+    
+    # Amplitude bins (7-level)
+    amplitude_bin = case_when(
+      amplitude_pct_change <= -100 ~ "Over 100% decrease",
+      amplitude_pct_change > -100 & amplitude_pct_change <= -50 ~ "50-100% decrease",
+      amplitude_pct_change > -50 & amplitude_pct_change < -5 ~ "5-50% decrease",
+      amplitude_pct_change >= -5 & amplitude_pct_change <= 5 ~ "Less than 5% change",
+      amplitude_pct_change > 5 & amplitude_pct_change <= 50 ~ "5-50% increase",
+      amplitude_pct_change > 50 & amplitude_pct_change <= 100 ~ "50-100% increase",
+      amplitude_pct_change > 100 ~ "Over 100% increase"
+    ),
+    amplitude_bin = factor(amplitude_bin, levels = c(
+      "Over 100% decrease", "50-100% decrease", "5-50% decrease",
+      "Less than 5% change",
+      "5-50% increase", "50-100% increase", "Over 100% increase"
+    )),
+    
+    # Growing season proportion bins
+    grow_prop_bin = case_when(
+      grow_prop_change <= -15 ~ "Over 15% decrease",
+      grow_prop_change > -15 & grow_prop_change <= -10 ~ "10-15% decrease",
+      grow_prop_change > -10 & grow_prop_change < -3 ~ "3-10% decrease",
+      grow_prop_change >= -3 & grow_prop_change <= 3 ~ "Less than 3% change",
+      grow_prop_change > 3 & grow_prop_change <= 10 ~ "3-10% increase",
+      grow_prop_change > 10 & grow_prop_change <= 15 ~ "10-15% increase",
+      grow_prop_change > 15 ~ "Over 15% increase"
+    ),
+    grow_prop_bin = factor(grow_prop_bin, levels = c(
+      "Over 15% decrease", "10-15% decrease", "3-10% decrease",
+      "Less than 3% change",
+      "3-10% increase", "10-15% increase", "Over 15% increase"
+    )),
+    
+    # COG bins (months)
+    COG_bin = case_when(
+      COG_change <= -1.5 ~ "Over 1.5mo earlier",
+      COG_change > -1.5 & COG_change <= -0.75 ~ "0.75-1.5mo earlier",
+      COG_change > -0.75 & COG_change < -0.25 ~ "0.25-0.75mo earlier",
+      COG_change >= -0.25 & COG_change <= 0.25 ~ "Less than 0.25mo change",
+      COG_change > 0.25 & COG_change <= 0.75 ~ "0.25-0.75mo later",
+      COG_change > 0.75 & COG_change <= 1.5 ~ "0.75-1.5mo later",
+      COG_change > 1.5 ~ "Over 1.5mo later"
+    ),
+    COG_bin = factor(COG_bin, levels = c(
+      "Over 1.5mo earlier", "0.75-1.5mo earlier", "0.25-0.75mo earlier",
+      "Less than 0.25mo change",
+      "0.25-0.75mo later", "0.75-1.5mo later", "Over 1.5mo later"
+    )),
+    
+    # Direction indicators for fill colors
+    duration_direction = case_when(
+      duration_change < -5 ~ "decrease",
+      duration_change > 5 ~ "increase",
+      TRUE ~ "minimal"
+    ),
+    amplitude_direction = case_when(
+      amplitude_pct_change < -5 ~ "decrease",
+      amplitude_pct_change > 5 ~ "increase",
+      TRUE ~ "minimal"
+    ),
+    grow_prop_direction = case_when(
+      grow_prop_change < -3 ~ "decrease",
+      grow_prop_change > 3 ~ "increase",
+      TRUE ~ "minimal"
+    ),
+    COG_direction = case_when(
+      COG_change < -0.25 ~ "earlier",
+      COG_change > 0.25 ~ "later",
+      TRUE ~ "minimal"
+    )
+  )
+
+# ========== STEP 9: Calculate triangle overlay data (warmest vs first) ==========
+cpb_triangle <- polygon_decade_cpb_three_groups %>%
+  filter(Decade %in% c(first_decade, warmest_decade)) %>%
+  mutate(Decade_clean = gsub("-", "_", Decade)) %>%
+  pivot_wider(
+    id_cols = c(Name, Group),
+    names_from = Decade_clean,
+    values_from = c(duration, amplitude, COG, peak_month),
+    names_sep = "_"
+  )
+
+warmest_clean <- gsub("-", "_", warmest_decade)
+
+triangle_data <- cpb_triangle %>%
+  mutate(
+    # Warmest period changes
+    duration_change_warm = .data[[paste0("duration_", warmest_clean)]] - 
+                           .data[[paste0("duration_", first_clean)]],
+    amplitude_change_warm = .data[[paste0("amplitude_", warmest_clean)]] - 
+                            .data[[paste0("amplitude_", first_clean)]],
+    amplitude_pct_change_warm = (amplitude_change_warm / 
+                                 .data[[paste0("amplitude_", first_clean)]]) * 100,
+    COG_change_warm = .data[[paste0("COG_", warmest_clean)]] - 
+                      .data[[paste0("COG_", first_clean)]],
+    peak_month_change_warm = .data[[paste0("peak_month_", warmest_clean)]] - 
+                             .data[[paste0("peak_month_", first_clean)]],
+    
+    # Size classes for triangle overlay
+    duration_size_class = case_when(
+      abs(duration_change_warm) < 5 ~ "minimal",
+      abs(duration_change_warm) < 30 ~ "small",
+      abs(duration_change_warm) < 60 ~ "medium",
+      TRUE ~ "large"
+    ),
+    amplitude_size_class = case_when(
+      abs(amplitude_pct_change_warm) < 5 ~ "minimal",
+      abs(amplitude_pct_change_warm) < 50 ~ "small",
+      abs(amplitude_pct_change_warm) < 100 ~ "medium",
+      TRUE ~ "large"
+    ),
+    COG_size_class = case_when(
+      abs(COG_change_warm) < 0.25 ~ "minimal",
+      abs(COG_change_warm) < 0.75 ~ "small",
+      abs(COG_change_warm) < 1.5 ~ "medium",
+      TRUE ~ "large"
+    ),
+    
+    # Direction for triangles
+    duration_direction_warm = ifelse(duration_change_warm < 0, "decrease", "increase"),
+    amplitude_direction_warm = ifelse(amplitude_change_warm < 0, "decrease", "increase"),
+    COG_direction_warm = ifelse(COG_change_warm < 0, "earlier", "later")
+  )
+
+# ========== STEP 10: Print summary statistics ==========
+cat("\n=== PHENOLOGY CHANGES SUMMARY ===\n")
+
+for(grp in c("Total", "Copepods+Euphausiids", "Others")) {
+  cat("\n", grp, ":\n", sep = "")
+  
+  # Get summary data for three decades
+  first_row <- decade_cpb_summary_three_groups %>%
+    filter(Group == grp, Decade == first_decade)
+  warmest_row <- decade_cpb_summary_three_groups %>%
+    filter(Group == grp, Decade == warmest_decade)
+  last_row <- decade_cpb_summary_three_groups %>%
+    filter(Group == grp, Decade == last_decade)
+  
+  if(nrow(first_row) > 0 && nrow(last_row) > 0) {
+    # Last vs First changes
+    cat("  [", last_decade, " vs ", first_decade, "]\n", sep = "")
+    cat("    Duration:  ", sprintf("%+.1f days (%.1f%%)", 
+                                   last_row$median_duration - first_row$median_duration,
+                                   (last_row$median_duration - first_row$median_duration) / 
+                                     first_row$median_duration * 100), "\n")
+    cat("    Amplitude: ", sprintf("%+.0f µg C/m³ (%.1f%%)", 
+                                   last_row$median_amplitude - first_row$median_amplitude,
+                                   (last_row$median_amplitude - first_row$median_amplitude) / 
+                                     first_row$median_amplitude * 100), "\n")
+    cat("    COG:       ", sprintf("%+.2f months", 
+                                   last_row$median_COG - first_row$median_COG), "\n")
+    cat("    Peak:      ", sprintf("Month %.1f → %.1f", 
+                                   first_row$median_peak_month, 
+                                   last_row$median_peak_month), "\n")
+  }
+  
+  if(nrow(first_row) > 0 && nrow(warmest_row) > 0) {
+    # Warmest vs First changes
+    cat("  [", warmest_decade, " vs ", first_decade, "]\n", sep = "")
+    cat("    Duration:  ", sprintf("%+.1f days (%.1f%%)", 
+                                   warmest_row$median_duration - first_row$median_duration,
+                                   (warmest_row$median_duration - first_row$median_duration) / 
+                                     first_row$median_duration * 100), "\n")
+    cat("    Amplitude: ", sprintf("%+.0f µg C/m³ (%.1f%%)", 
+                                   warmest_row$median_amplitude - first_row$median_amplitude,
+                                   (warmest_row$median_amplitude - first_row$median_amplitude) / 
+                                     first_row$median_amplitude * 100), "\n")
+  }
+}
+
+# ========== STEP 11: Export data tables ==========
+cat("\n✓ CPB calculation completed successfully\n")
+cat("✓ Prepared", nrow(polygon_fill_data), "polygon-group combinations for spatial visualization\n")
+cat("✓ Ready for Phenology_Visualization and Duration_Amplitude_Spatial_Change chunks\n")
+
+# ========== STEP 12: Prepare data for Phenology_Visualization1 ==========
+
+# Monthly biomass by three target decades (for top row plots)
+monthly_3dec <- decadal_monthly_three_groups %>%
+  filter(Decade %in% c(first_decade, warmest_decade, last_decade)) %>%
+  group_by(Decade, Month) %>%
+  summarise(
+    mean_total = mean(decade_monthly_total, na.rm = TRUE),
+    se_total = sd(decade_monthly_total, na.rm = TRUE) / sqrt(n()),
+    mean_DC = mean(decade_monthly_DC, na.rm = TRUE),
+    se_DC = sd(decade_monthly_DC, na.rm = TRUE) / sqrt(n()),
+    mean_others = mean(decade_monthly_others, na.rm = TRUE),
+    se_others = sd(decade_monthly_others, na.rm = TRUE) / sqrt(n()),
+    .groups = "drop"
+  ) %>%
+  mutate(Decade = factor(Decade, levels = c(first_decade, warmest_decade, last_decade)))
+
+# SST monthly pattern by three target decades
+sst_monthly_3dec <- base_monthly_hTC2 %>%
+  filter(Decade %in% c(first_decade, warmest_decade, last_decade)) %>%
+  group_by(Decade, Month) %>%
+  summarise(
+    mean_SST = mean(SST_mean, na.rm = TRUE),
+    se_SST = sd(SST_mean, na.rm = TRUE) / sqrt(n()),
+    .groups = "drop"
+  ) %>%
+  mutate(Decade = factor(Decade, levels = c(first_decade, warmest_decade, last_decade)))
+
+# Simplify variable names for downstream use
+polygon_cpb_3groups <- polygon_decade_cpb_three_groups
+decade_cpb_summary <- decade_cpb_summary_three_groups
+
+cat("Data prepared for Phenology_Visualization1:\n")
+cat("  monthly_3dec:", nrow(monthly_3dec), "records\n")
+cat("  sst_monthly_3dec:", nrow(sst_monthly_3dec), "records\n")
+
+# Clean up intermediate objects
+rm(polygon_decade_cpb_total, polygon_decade_cpb_DC, polygon_decade_cpb_others,
+   cpb_fill, cpb_triangle, first_clean, last_clean, warmest_clean)
+invisible(gc())
+
+```
+
+### 3.3 Fig. 3
+
+```{r Fig3_MonthlyYear, echo=FALSE, message=FALSE, warning=FALSE}
+# Fig. 3: Seasonal cycle changes (main figure)
+# Row 1 (a-d): Long-term trends (34 hTC polygons)
+# Row 2 (e-h): Three-decade comparison (33 hTC2 polygons) + CPB markers
+# Fig. S3: Supplementary - Monthly cycles with all decades (34 hTC polygons)
+
+# ==================== 0. VERIFY REQUIRED DATA ====================
+stopifnot(
+  exists("fig3_monthly_by_decade"), exists("fig3_monthly_overall"),
+  exists("fig3_monthly_by_decade_htc2"),
+  exists("total_annual"), exists("total_grow"), exists("total_nongrow"),
+  exists("DC_annual"), exists("DC_grow"), exists("DC_nongrow"),
+  exists("other_annual"), exists("other_grow"), exists("other_nongrow"),
+  exists("sst_annual"), exists("sst_grow"), exists("sst_nongrow"),
+  exists("decade_cpb_summary"),
+  exists("n_polygons"), exists("year_range")
+)
+
+# ==================== 1. COLORS & THEME ====================
+col_grow_main    <- "#009E73"
+col_nongrow_main <- "#5E3C99"
+col_annual       <- "grey50"
+
+col_coldest <- "#4575B4"
+col_warmest <- "#D73027"
+col_recent  <- "#878787"
+
+decade_colors_seq <- c(
+  "1958-1970" = "#7B2D8E", "1971-1980" = "#2166AC", "1981-1990" = "#27AE60",
+  "1991-2000" = "#F0C929", "2001-2010" = "#E67E22", "2011-2021" = "#B2182B"
+)
+
+shade_grow_color    <- "#A5D6A7"
+shade_coldest_color <- "#4575B4"
+shade_warmest_color <- "#D73027"
+
+theme_phenology <- theme_minimal(base_size = 8) +
+  theme(
+    text = element_text(color = "black"),
+    axis.title = element_text(size = 8, face = "bold"),
+    axis.text = element_text(size = 7),
+    axis.line = element_line(linewidth = LINE_AXIS, color = "black"),
+    axis.ticks = element_line(linewidth = LINE_AXIS, color = "black"),
+    axis.ticks.length = unit(0.1, "cm"),
+    panel.grid.major = element_line(linewidth = LINE_REF, color = "grey90"),
+    panel.grid.minor = element_blank(),
+    panel.border = element_rect(color = "black", fill = NA, linewidth = LINE_AXIS),
+    legend.position = "none",
+    plot.margin = margin(2, 4, 2, 2),
+    plot.tag = element_text(size = 10, face = "bold")
+  )
+
+format_y_int <- function(x) format(round(x), big.mark = "", scientific = FALSE)
+format_y_dec <- function(x) format(round(x, 1), big.mark = "", scientific = FALSE)
+
+shade_grow    <- data.frame(xmin = 4.5, xmax = 9.5, ymin = -Inf, ymax = Inf)
+shade_coldest <- data.frame(xmin = 1958, xmax = 1970, ymin = -Inf, ymax = Inf)
+shade_warmest <- data.frame(xmin = 2001, xmax = 2010, ymin = -Inf, ymax = Inf)
+
+# ==================== 2. ROW 1: LONG-TERM TRENDS (a-d, 34 hTC polygons) ====================
+create_trend_plot <- function(annual_stats, grow_stats, nongrow_stats, y_label, is_sst = FALSE) {
+  p <- ggplot() +
+    geom_rect(data = shade_coldest, aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax),
+              fill = shade_coldest_color, alpha = 0.15, inherit.aes = FALSE) +
+    geom_rect(data = shade_warmest, aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax),
+              fill = shade_warmest_color, alpha = 0.15, inherit.aes = FALSE) +
+    # Annual (grey)
+    geom_line(data = annual_stats$annual, aes(x = Year, y = Mean),
+              color = col_annual, linewidth = 0.5, alpha = 0.5) +
+    geom_line(data = annual_stats$decadal, aes(x = Decade_Center, y = Decadal_Mean),
+              color = col_annual, linewidth = 0.8) +
+    geom_errorbar(data = annual_stats$decadal,
+              aes(x = Decade_Center, ymin = Decadal_Mean - Decadal_SD, ymax = Decadal_Mean + Decadal_SD),
+                  color = col_annual, width = 1.5, linewidth = 0.3) +
+    geom_point(data = annual_stats$decadal, aes(x = Decade_Center, y = Decadal_Mean),
+               color = col_annual, fill = "white", size = 2.2, shape = 21, stroke = 0.4) +
+    # Oct-Apr (purple)
+    geom_line(data = nongrow_stats$annual, aes(x = Year, y = Mean),
+              color = col_nongrow_main, linewidth = 0.5, alpha = 0.4) +
+    geom_line(data = nongrow_stats$decadal, aes(x = Decade_Center, y = Decadal_Mean),
+              color = col_nongrow_main, linewidth = 0.9) +
+    geom_errorbar(data = nongrow_stats$decadal,
+                  aes(x = Decade_Center, ymin = Decadal_Mean - Decadal_SD, ymax = Decadal_Mean + Decadal_SD),
+                  color = col_nongrow_main, width = 1.5, linewidth = 0.35) +
+    geom_point(data = nongrow_stats$decadal, aes(x = Decade_Center, y = Decadal_Mean),
+               color = col_nongrow_main, fill = "white", size = 2.2, shape = 21, stroke = 0.4) +
+    # May-Sep (green)
+    geom_line(data = grow_stats$annual, aes(x = Year, y = Mean),
+              color = col_grow_main, linewidth = 0.5, alpha = 0.4) +
+    geom_line(data = grow_stats$decadal, aes(x = Decade_Center, y = Decadal_Mean),
+              color = col_grow_main, linewidth = 0.9) +
+    geom_errorbar(data = grow_stats$decadal,
+                  aes(x = Decade_Center, ymin = Decadal_Mean - Decadal_SD, ymax = Decadal_Mean + Decadal_SD),
+                  color = col_grow_main, width = 1.5, linewidth = 0.35) +
+    geom_point(data = grow_stats$decadal, aes(x = Decade_Center, y = Decadal_Mean),
+               color = col_grow_main, fill = "white", size = 2.2, shape = 21, stroke = 0.4) +
+    scale_x_continuous(breaks = seq(1970, 2020, 10), expand = c(0.02, 0)) +
+    labs(x = "Year", y = y_label) +
+    theme_phenology +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1, size = 6))
+  
+  if(is_sst) {
+    p <- p + scale_y_continuous(breaks = scales::pretty_breaks(n = 4),
+                                labels = format_y_dec,
+                                expand = c(0.05, 0.05))
+  } else {
+    p <- p + scale_y_continuous(breaks = c(0, 4000, 8000),
+                                limits = c(0, 9000),
+                                labels = format_y_int,
+                                expand = c(0.02, 0))
+  }
+  return(p)
+}
+
+pa <- create_trend_plot(total_annual, total_grow, total_nongrow,
+                        expression(bold("Total biomass") ~ scriptstyle((mu*g~C~m^{-3}))), FALSE)
+
+pb <- create_trend_plot(DC_annual, DC_grow, DC_nongrow,
+                        expression(atop(bold("Dominant crustaceans"), scriptstyle((mu*g~C~m^{-3})))), FALSE) +
+  theme(plot.margin = margin(2, 4, 2, 8))
+
+pc <- create_trend_plot(other_annual, other_grow, other_nongrow,
+                        expression(atop(bold("Remaining taxa"), scriptstyle((mu*g~C~m^{-3})))), FALSE)
+
+pd <- create_trend_plot(sst_annual, sst_grow, sst_nongrow,
+                        expression(bold("SST") ~ "("*degree*C*")"), TRUE)
+
+# ==================== 3. ROW 2: THREE-DECADE COMPARISON (e-h, 33 hTC2 polygons) ====================
+Key_decades <- c("1958-1970", "2001-2010", "2011-2021")
+
+fig3_monthly_3dec <- fig3_monthly_by_decade_htc2 %>%
+  filter(Decade %in% Key_decades) %>%
+  mutate(Decade = factor(Decade, levels = Key_decades))
+
+three_dec_colors <- c("1958-1970" = col_coldest, "2001-2010" = col_warmest, "2011-2021" = col_recent)
+fill_coldest <- "#C6DBEF"
+fill_warmest <- "#FCBBA1"
+
+cpb_marker_size   <- 2.0
+cpb_marker_stroke <- 0.6
+
+create_3dec_plot <- function(y_col, y_label, is_sst = FALSE, cpb_group = NULL) {
+  y_min_val   <- 0
+  cold_data   <- fig3_monthly_3dec %>% filter(Decade == "1958-1970") %>% arrange(Month)
+  warm_data   <- fig3_monthly_3dec %>% filter(Decade == "2001-2010") %>% arrange(Month)
+  recent_data <- fig3_monthly_3dec %>% filter(Decade == "2011-2021") %>% arrange(Month)
+  
+  p <- ggplot() +
+    geom_rect(data = shade_grow, aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax),
+              fill = shade_grow_color, alpha = 0.45, inherit.aes = FALSE)
+  
+  if (nrow(cold_data) >= 2)
+    p <- p + geom_ribbon(data = cold_data,
+                         aes(x = Month, ymin = y_min_val, ymax = !!sym(y_col)),
+                         fill = fill_coldest, alpha = 0.5)
+  if (nrow(warm_data) >= 2)
+    p <- p + geom_ribbon(data = warm_data,
+                         aes(x = Month, ymin = y_min_val, ymax = !!sym(y_col)),
+                         fill = fill_warmest, alpha = 0.5)
+  if (nrow(recent_data) >= 2)
+    p <- p + geom_line(data = recent_data,
+                       aes(x = Month, y = !!sym(y_col)),
+                       color = col_recent, linetype = "solid", linewidth = 0.7)
+  if (nrow(cold_data) >= 2)
+    p <- p + geom_line(data = cold_data,
+                       aes(x = Month, y = !!sym(y_col)),
+                       color = col_coldest, linetype = "solid", linewidth = 1.0)
+  if (nrow(warm_data) >= 2)
+    p <- p + geom_line(data = warm_data,
+                       aes(x = Month, y = !!sym(y_col)),
+                       color = col_warmest, linetype = "solid", linewidth = 1.0)
+  
+  # CPB 25/50/75 markers (biomass panels only)
+  if (!is.null(cpb_group)) {
+    cpb_sub <- decade_cpb_summary %>%
+      filter(Group == cpb_group, Decade %in% Key_decades)
+    y_top <- if(is_sst) max(fig3_monthly_3dec[[y_col]], na.rm = TRUE) * 1.05 else 8500
+    y_bot <- if(is_sst) min(fig3_monthly_3dec[[y_col]], na.rm = TRUE) * 0.95 else 400
+    
+    for (i in seq_len(nrow(cpb_sub))) {
+      dec_i <- as.character(cpb_sub$Decade[i])
+      col_i <- three_dec_colors[dec_i]
+      if (!is.na(cpb_sub$median_CPB25_month[i]))
+        p <- p + annotate("point", x = cpb_sub$median_CPB25_month[i], y = y_bot,
+                          shape = 2, size = cpb_marker_size, stroke = cpb_marker_stroke, color = col_i)
+      # if (!is.na(cpb_sub$median_CPB25_month[i]))
+      #   p <- p + annotate("point", x = cpb_sub$median_CPB25_month[i], y = y_top,
+      #                     shape = 2, size = cpb_marker_size, stroke = cpb_marker_stroke, color = col_i)
+      if (!is.na(cpb_sub$median_CPB50_month[i]))
+        p <- p + geom_vline(xintercept = cpb_sub$median_CPB50_month[i],
+                            color = col_i, linetype = "dashed", linewidth = 0.4, alpha = 0.7)
+      if (!is.na(cpb_sub$median_CPB75_month[i]))
+        p <- p + annotate("point", x = cpb_sub$median_CPB75_month[i], y = y_bot,
+                          shape = 6, size = cpb_marker_size, stroke = cpb_marker_stroke, color = col_i)
+    }
+  }
+  
+  p <- p +
+    scale_x_continuous(breaks = c(1, 3, 5, 7, 9, 11),
+                       labels = c("Jan", "Mar", "May", "Jul", "Sep", "Nov"),
+                       expand = c(0.02, 0)) +
+    labs(x = "Month", y = y_label) +
+    theme_phenology
+  
+  if(is_sst) {
+    p <- p + scale_y_continuous(breaks = seq(6, 16, 2), limits = c(6, 17),
+                                labels = format_y_dec, expand = c(0.02, 0))
+  } else {
+    p <- p + scale_y_continuous(breaks = c(0, 4000, 8000), limits = c(0, 9000),
+                                labels = format_y_int, expand = c(0.02, 0))
+  }
+  return(p)
+}
+
+pe <- create_3dec_plot("Mean_Total",
+                       expression(bold("Total biomass") ~ scriptstyle((mu*g~C~m^{-3}))),
+                       FALSE, "Total")
+pf <- create_3dec_plot("Mean_DC",
+                       expression(atop(bold("Dominant crustaceans"), scriptstyle((mu*g~C~m^{-3})))),
+                       FALSE, "Copepods+Euphausiids") +
+  theme(plot.margin = margin(2, 4, 2, 8))
+pg <- create_3dec_plot("Mean_Other",
+                       expression(atop(bold("Remaining taxa"), scriptstyle((mu*g~C~m^{-3})))), FALSE, "Others")
+
+ph <- create_3dec_plot("Mean_SST",
+                       expression(bold("SST") ~ "("*degree*C*")"),
+                       TRUE, NULL)
+
+# ==================== 4. LEGENDS ====================
+season_legend_plot <- ggplot(data.frame(
+  Season = factor(c("May-Sep", "Oct-Apr", "Annual"), levels = c("May-Sep", "Oct-Apr", "Annual")),
+  x = 1:3, y = 1:3),
+  aes(x, y, color = Season)) +
+  geom_point(size = 2.5, shape = 21, fill = "white", stroke = 1) +
+  geom_line(linewidth = 0.8) +
+  scale_color_manual(values = c("May-Sep" = col_grow_main, "Oct-Apr" = col_nongrow_main, "Annual" = col_annual)) +
+  theme_void() +
+  theme(legend.position = "bottom", legend.direction = "horizontal",
+        legend.title = element_text(size = 7, face = "bold"),
+        legend.text = element_text(size = 6), legend.key.size = unit(0.3, "cm"))
+season_legend <- cowplot::get_legend(season_legend_plot)
+
+three_dec_legend_plot <- ggplot(data.frame(
+  Decade = factor(Key_decades, levels = Key_decades),
+  x = c(1, 4, 7), xend = c(2.5, 5.5, 8.5), y = rep(1, 3))) +
+  geom_segment(aes(x = x, xend = xend, y = y, yend = y, color = Decade, linewidth = Decade)) +
+  scale_color_manual(values = three_dec_colors,
+                     labels = c("1958-1970 (coldest)", "2001-2010 (warmest)", "2011-2021 (recent)")) +
+  scale_linewidth_manual(values = c("1958-1970" = 1.0, "2001-2010" = 1.0, "2011-2021" = 0.7),
+                         labels = c("1958-1970 (coldest)", "2001-2010 (warmest)", "2011-2021 (recent)")) +
+  guides(color = guide_legend(override.aes = list(linewidth = c(1.0, 1.0, 0.7))),
+         linewidth = "none") +
+  theme_void() +
+  theme(legend.position = "bottom", legend.direction = "horizontal",
+        legend.title = element_blank(),
+        legend.text = element_text(size = 6),
+        legend.key.width = unit(0.8, "cm"), legend.key.size = unit(0.3, "cm"))
+three_dec_legend <- cowplot::get_legend(three_dec_legend_plot)
+
+cpb_legend_plot <- ggplot(data.frame(
+  label = c("CPB25", "CPB75", "CPB50"),
+  x = c(1, 2, 3), y = c(1, 1, 1),
+  shape = c(2, 6, NA),
+  ltype = c(NA, NA, 2))) +
+  geom_point(data = ~ subset(., label != "CPB50"),
+             aes(x = x, y = y, shape = label),
+             color = "grey40", size = 2, stroke = 0.6) +
+  geom_line(data = ~ subset(., label == "CPB50"),
+            aes(x = x, y = y, linetype = label),
+            color = "grey40", linewidth = 0.5) +
+  scale_shape_manual(values = c("CPB25" = 2, "CPB75" = 6),
+                     guide = guide_legend(title = NULL,
+                       override.aes = list(linetype = 0))) +
+  scale_linetype_manual(values = c("CPB50" = "dashed"),
+                        guide = guide_legend(title = NULL,
+                          override.aes = list(shape = NA))) +
+  theme_void() +
+  theme(legend.position = "bottom", legend.direction = "horizontal",
+        legend.text = element_text(size = 6), legend.key.size = unit(0.3, "cm"),
+        legend.spacing.x = unit(0.1, "cm"))
+cpb_legend <- cowplot::get_legend(cpb_legend_plot)
+
+# ==================== 5. ASSEMBLE FIG. 3 ====================
+row1 <- (pa | pb | pc | pd) + plot_layout(ncol = 4)
+row2 <- (pe | pf | pg | ph) + plot_layout(ncol = 4)
+
+bottom_legend <- cowplot::plot_grid(three_dec_legend, cpb_legend, ncol = 2, rel_widths = c(2, 1))
+
+fig3_main <- (row1 / wrap_plots(season_legend) / row2 / wrap_elements(bottom_legend)) +
+  plot_layout(heights = c(1, 0.08, 1, 0.08))
+
+fig3_final <- fig3_main +
+  plot_annotation(tag_levels = list(c('a', 'b', 'c', 'd', '', 'e', 'f', 'g', 'h', ''))) &
+  theme(plot.tag = element_text(size = 10, face = "bold"),
+        plot.tag.position = c(0.02, 0.98))
+
+print(fig3_final)
+
+# ==================== 6. SAVE FIG. 3 ====================
+ggsave(here::here("output", "figures", "Fig3_Seasonal_LongTerm_Patterns.pdf"), fig3_final,
+       width = 18.3, height = 11.6, units = "cm", device = cairo_pdf)
+
+# ==================== 7. OUTPUT: Monthly means table (e-h, hTC2) ====================
+monthly_means_3dec <- fig3_monthly_3dec %>%
+  tidyr::pivot_wider(
+    id_cols = Month,
+    names_from = Decade,
+    values_from = c(Mean_Total, Mean_DC, Mean_Other, Mean_SST),
+    names_glue = "{Decade}_{.value}"
+  ) %>%
+  arrange(Month)
+
+
+# ==================== 8. FIG. 3 CAPTION ====================
+n_htc2 <- length(hTC2_polygons)
+fig3_caption <- sprintf(
+  "Fig. 3 | Seasonal and long-term variability in zooplankton biomass and sea surface temperature (SST) across 34 CPR polygons in the North Atlantic (1958–2021). (a–d) Long-term trends in growing-season (May–September, green), non-growing-season (October–April, purple), and annual mean values (gray) of total zooplankton biomass, dominant crustacean biomass, the remaining taxa biomass, and SST. Circles indicate decadal means ± SD; background shading highlights the coldest (1958–1970) and warmest (2001–2010) decades. (e–h) Comparison of monthly patterns among coldest (blue), warmest (red), and recent (2011–2021, gray) decades, using data from 33 polygons, without C06 due to insufficient temporal coverage during 1958–1970. Green shading indicates the growing season. Triangles show CPB25 (cumulative biomass percentiles, up, see methods) and CPB75 (down) from coldest (blue) and warmest (red) decades.")
+
+cat("\n", safe_wrap_title(fig3_caption, 80), "\n")
+
+
+# ==================== 9. FIG. S3: MONTHLY CYCLES ALL DECADES ====================
+create_monthly_plot_supp <- function(y_col, y_label, is_sst = FALSE) {
+  p <- ggplot() +
+    geom_rect(data = shade_grow, aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax),
+              fill = shade_grow_color, alpha = 0.45, inherit.aes = FALSE) +
+    geom_point(data = fig3_monthly_by_decade, aes(x = Month, y = !!sym(y_col), color = Decade),
+               size = 1.8, alpha = 0.85) +
+    geom_line(data = fig3_monthly_by_decade, aes(x = Month, y = !!sym(y_col),
+              color = Decade, group = Decade),
+              linewidth = 0.5, alpha = 0.6) +
+    scale_color_manual(values = decade_colors_seq, name = "Decade") +
+    scale_x_continuous(breaks = c(1, 3, 5, 7, 9, 11),
+                       labels = c("Jan", "Mar", "May", "Jul", "Sep", "Nov"),
+                       expand = c(0.02, 0)) +
+    labs(x = "Month", y = y_label) +
+    theme_phenology
+
+  if (is_sst) {
+    p <- p + scale_y_continuous(breaks = scales::pretty_breaks(n = 4),
+                                labels = format_y_dec, expand = c(0.02, 0.05))
+  } else {
+    p <- p + scale_y_continuous(breaks = c(0, 4000, 8000), limits = c(0, 9000),
+                                labels = format_y_int, expand = c(0.02, 0))
+  }
+  return(p)
+}
+
+ps_a <- create_monthly_plot_supp("Mean_Total",
+                                 expression(bold("Total biomass") ~ (mu*g~C~m^{-3})), FALSE)
+ps_b <- create_monthly_plot_supp("Mean_DC",
+                                 expression(atop(bold("Dominant crustaceans"), (mu*g~C~m^{-3}))),
+                                 FALSE)
+ps_c <- create_monthly_plot_supp("Mean_Other",
+                                 expression(atop(bold("Remaining taxa"), (mu*g~C~m^{-3}))), FALSE)
+ps_d <- create_monthly_plot_supp("Mean_SST",
+                                 expression(bold("SST") ~ "("*degree*C*")"), TRUE)
+
+# Legend: all 6 decades in one row
+ps_a_leg <- ps_a +
+  guides(color = guide_legend(nrow = 1)) +
+  theme(legend.position = "bottom", legend.direction = "horizontal",
+        legend.title = element_text(size = 7, face = "bold"),
+        legend.text = element_text(size = 6),
+        legend.key.size = unit(0.25, "cm"),
+        legend.key.width = unit(0.4, "cm"),
+        legend.spacing.x = unit(0.15, "cm"),
+        legend.margin = margin(0, 0, 0, 0))
+supp_legend <- cowplot::get_legend(ps_a_leg)
+ps_a_noleg <- ps_a + theme(legend.position = "none")
+
+figS_monthly <- (ps_a_noleg | ps_b | ps_c | ps_d) + plot_layout(ncol = 4)
+figS_final <- (figS_monthly / wrap_plots(supp_legend)) +
+  plot_layout(heights = c(1, 0.1))
+figS_final <- figS_final +
+  plot_annotation(tag_levels = list(c('a', 'b', 'c', 'd', ''))) &
+  theme(plot.tag = element_text(size = 10, face = "bold"),
+        plot.tag.position = c(0.02, 0.98))
+
+print(figS_final)
+
+ggsave(here::here("output", "figures", "FigS3_Monthly_Cycles_AllDecades.pdf"), figS_final,
+       width = 18.3, height = 6, units = "cm", device = cairo_pdf)
+
+figS3_caption <- sprintf(
+  "Supplementary Fig. S3 | Seasonal cycle in zooplankton biomass and sea surface temperature (SST) across 34 CPR polygons in the North Atlantic (1958–2021). (a–d) Monthly patterns across six decades for total zooplankton biomass, dominant crustacean biomass, remaining taxa biomass, and SST. Green shading indicates the growing season (May–September)."
+)
+
+cat("\n", safe_wrap_title(figS3_caption, 80), "\n")
+
+# ==================== 10. CLEANUP ====================
+rm(pa, pb, pc, pd, pe, pf, pg, ph,
+   ps_a, ps_b, ps_c, ps_d, ps_a_leg, ps_a_noleg, supp_legend,
+   row1, row2, fig3_main, figS_monthly, figS_final,
+   season_legend, three_dec_legend,
+   season_legend_plot, three_dec_legend_plot,
+   fig3_monthly_3dec, monthly_means_3dec)
+invisible(gc())
+
+```
+
+## **4 Phenology metrics**
+
+### 4.1 Fig. 4a
+
+```{r Fig4a, echo=FALSE, message=FALSE, warning=FALSE}
+# Fig.4a: Biomass difference between warmest (2001-2010) and coldest (1958-1970)
+#   Black outline: total annual biomass change (sum of 12 decadal monthly means)
+#   Orange fill:   growing-season (May-Sep) dominant crustacean biomass change
+
+
+two_decades <- c("1958-1970", "2001-2010")
+
+# Step 1: decadal monthly means per polygon
+decade_monthly_means <- base_monthly %>%
+  filter(Name %in% hTC2_polygons, Decade %in% two_decades) %>%
+  group_by(Name, Decade, Month) %>%
+  summarise(
+    total_mean = mean(Monthly_Mean_Total_Biomass_Filled, na.rm = TRUE),
+    DC_mean    = mean(Monthly_Mean_Copepods_Euphausiids_Biomass_Filled, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# Step 2: sum months per polygon per decade
+total_by_decade <- decade_monthly_means %>%
+  group_by(Name, Decade) %>%
+  summarise(annual_total = sum(total_mean, na.rm = TRUE), .groups = "drop")
+
+DC_grow_by_decade <- decade_monthly_means %>%
+  filter(Month %in% 5:9) %>%
+  group_by(Name, Decade) %>%
+  summarise(grow_dc = sum(DC_mean, na.rm = TRUE), .groups = "drop")
+
+# Step 3: warmest minus coldest
+bar_data <- total_by_decade %>%
+  pivot_wider(names_from = Decade, values_from = annual_total) %>%
+  rename(total_cold = `1958-1970`, total_warm = `2001-2010`) %>%
+  inner_join(
+    DC_grow_by_decade %>%
+      pivot_wider(names_from = Decade, values_from = grow_dc) %>%
+      rename(DC_cold = `1958-1970`, DC_warm = `2001-2010`),
+    by = "Name"
+  ) %>%
+  mutate(
+    total_change = total_warm - total_cold,
+    DC_change    = DC_warm - DC_cold
+  ) %>%
+  dplyr::select(Name, total_change, DC_change) %>%
+  arrange(Name) %>%
+  mutate(Name = factor(Name, levels = Name))
+
+# ==================== PANEL A: PLOT ====================
+fig4a <- ggplot(bar_data, aes(x = Name)) +
+  geom_col(aes(y = DC_change),
+           fill = "#F5633C", color = NA, width = 0.6) +
+  geom_col(aes(y = total_change),
+           fill = NA, color = "black", linewidth = 0.4, width = 0.6) +
+  geom_hline(yintercept = 0, linewidth = 0.5, color = "black") +
+  # Annotate positive-value polygons
+  geom_text(data = bar_data %>% filter(DC_change > 0),
+            aes(y = DC_change, label = round(DC_change, 0)),
+            vjust = -0.5, size = 2.2, color = "#F5633C", fontface = "bold") +
+  # Invisible geoms for legend
+  geom_rect(aes(xmin = 0, xmax = 0, ymin = 0, ymax = 0,
+                linetype = "Annual total zooplankton (12-month sum)"),
+            fill = NA, color = "black", linewidth = 0.4, show.legend = TRUE) +
+  geom_rect(aes(xmin = 0, xmax = 0, ymin = 0, ymax = 0,
+                fill = "Dominant crustaceans (May–Sep sum)"),
+            color = NA, show.legend = TRUE) +
+  scale_x_discrete(position = "top") +
+  scale_y_continuous(expand = expansion(mult = c(0.05, 0.02)),
+                     breaks = c(-15000, -10000, -5000, 0, 500)) +
+  # scale_y_continuous(expand = expansion(mult = c(0.05, 0.02))) +
+  scale_fill_manual(name = NULL,
+    values = c("Dominant crustaceans (May–Sep sum)" = "#F5633C")) +
+  scale_linetype_manual(name = NULL,
+    values = c("Annual total zooplankton (12-month sum)" = "solid")) +
+  guides(
+    fill     = guide_legend(order = 2,
+                            override.aes = list(fill = "#F5633C", color = NA)),
+    linetype = guide_legend(order = 1,
+                            override.aes = list(fill = NA, color = "black", linewidth = 0.4))
+  ) +
+  labs(x = NULL, y = "Biomass change") +
+  theme_minimal(base_size = 9, base_family = "Arial") +
+  theme(
+    axis.text.x.top     = element_text(size = 6, angle = 90, hjust = 0, vjust = 0.5,
+                                       color = "black", face = "bold"),
+    axis.text.x.bottom  = element_blank(),
+    axis.ticks.x.bottom = element_blank(),
+    axis.text.y         = element_text(size = 8, color = "black"),
+    axis.title.y        = element_text(size = 8, color = "black"),
+    axis.line.x         = element_blank(),
+    axis.line.y         = element_line(linewidth = LINE_AXIS, color = "black"),
+    axis.ticks.y        = element_line(linewidth = LINE_AXIS, color = "black"),
+    axis.ticks.x.top    = element_line(linewidth = 0.3, color = "black"),
+    panel.grid.major.x  = element_blank(),
+    panel.grid.minor    = element_blank(),
+    panel.grid.major.y  = element_blank(),          # removed, 0-line via geom_hline
+    panel.border        = element_blank(),
+    plot.margin         = margin(2, 6, 2, 6),
+    legend.position     = "bottom",
+    legend.margin       = margin(t = -2, b = 0),
+    legend.text         = element_text(size = 7),
+    legend.key.size     = unit(0.35, "cm"),
+    legend.spacing.x    = unit(0.3, "cm")
+  )
+
+print(fig4a)
+
+ggsave(here::here("output", "figures", "Fig4a_barplot.pdf"), fig4a, width = 18.3, height = 5, units = "cm", device = cairo_pdf)
+
+Fig4a_caption <- sprintf(
+  "Fig. 4 | Warming-associated biomass changes in total zooplankton and dominant crustaceans across 33 North Atlantic CPR polygons between the coldest (1958–1970) and warmest (2001–2010) decades. a, Biomass change (warmest decade minus coldest decade, μg C m⁻³) per polygon using decadal monthly means. Open bars (black outline): changes in annual total zooplankton biomass (12-month sum); orange filled bars: growing-season biomass changes in dominant crustaceans (copepods and euphausiids; May–September sum). ")
+
+cat("\n", safe_wrap_title(Fig4a_caption, 80), "\n")
+
+# ==================== CLEANUP ====================
+rm(decade_monthly_means, total_by_decade, DC_grow_by_decade, bar_data, two_decades)
+invisible(gc())
+
+```
+
+### 4.2 Fig. 4b & Fig. S4
+
+```{r Fig4b_ColdestWarmest, echo=FALSE, message=FALSE, warning=FALSE}
+
+# Coldest (1958-1970) vs Warmest (2001-2010): Total | Dominant | Others
+# With CPB25 (triangle-up), CPB50 (dashed), CPB75 (triangle-down) markers
+
+# ==================== DATA PREPARATION ====================
+groups_config <- list(
+  Total = "Monthly_Mean_Total_Biomass_Filled",
+  `Copepods+Euphausiids` = "Monthly_Mean_Copepods_Euphausiids_Biomass_Filled", 
+  Others = "Monthly_Mean_Others_Biomass_Filled"
+)
+
+monthly_focus <- map_dfr(names(groups_config), function(grp) {
+  base_monthly %>%
+    filter(Name %in% hTC2_polygons, Decade %in% c("1958-1970", "2001-2010")) %>%
+    group_by(Name, Decade, Month) %>%
+    summarise(Biomass = mean(.data[[groups_config[[grp]]]], na.rm = TRUE),
+              .groups = "drop") %>%
+    mutate(Group = grp,
+           Decade = factor(Decade, levels = c("1958-1970", "2001-2010")))
+})
+
+# CPB data with 25/50/75
+cpb_focus <- polygon_decade_cpb_three_groups %>%
+  filter(Name %in% hTC2_polygons, Decade %in% c("1958-1970", "2001-2010")) %>%
+  dplyr::select(Name, Decade, Group, CPB25_month, CPB50_month, CPB75_month)
+
+polygon_grid_focus <- monthly_focus %>%
+  filter(Group == "Total") %>%
+  add_row_col_safe() %>%
+  dplyr::select(Name, Row, Col) %>%
+  distinct()
+
+# ==================== PANEL FUNCTION ====================
+create_panel_cw <- function(polygon_name, data, cpb_data,
+                            shade_color = "#A5D6A7") {
+  
+  col_cold <- "#2166AC"; col_warm <- "#B2182B"
+  poly_data <- data %>% filter(Name == polygon_name)
+  
+  if(nrow(poly_data) == 0 || n_distinct(poly_data$Decade) < 2) {
+    return(ggplot() + theme_void() + 
+             labs(title = polygon_name) +
+             theme(plot.title = element_text(size = 7, hjust = 0.5, color = "gray60")))
+  }
+  
+  d_cold <- poly_data %>% filter(Decade == "1958-1970") %>% arrange(Month)
+  d_warm <- poly_data %>% filter(Decade == "2001-2010") %>% arrange(Month)
+  
+  # Extract CPB25/50/75
+  cpb_cold <- cpb_data %>% filter(Name == polygon_name, Decade == "1958-1970")
+  cpb_warm <- cpb_data %>% filter(Name == polygon_name, Decade == "2001-2010")
+  
+  theme_panel <- theme_minimal(base_size = 6) +
+    theme(
+      axis.title = element_blank(),
+      axis.text = element_blank(),
+      axis.line = element_line(linewidth = 0.3, color = "black"),
+      axis.ticks = element_line(linewidth = 0.2, color = "black"),
+      axis.ticks.length = unit(0.1, "cm"),
+      panel.grid = element_blank(),
+      panel.border = element_rect(color = "black", fill = NA, linewidth = 0.4),
+      plot.title = element_text(size = 6.5, face = "bold", hjust = 0.5),
+      plot.margin = margin(2, 2, 2, 2),#(1, 1, 1, 1)
+      legend.position = "none"
+    )
+  
+  # Base: growing season shading
+  p <- ggplot() +
+    annotate("rect", xmin = 4.5, xmax = 9.5, ymin = 0, ymax = 12000,
+             fill = shade_color, alpha = 0.35)
+  
+  # Loess lines
+  if(nrow(d_cold) >= 4) {
+    p <- p + geom_smooth(data = d_cold, aes(x = Month, y = Biomass),
+                         method = "loess", span = 0.75, se = FALSE,
+                         color = col_cold, linewidth = 0.8)
+  }
+  if(nrow(d_warm) >= 4) {
+    p <- p + geom_smooth(data = d_warm, aes(x = Month, y = Biomass),
+                         method = "loess", span = 0.75, se = FALSE,
+                         color = col_warm, linewidth = 0.8)
+  }
+  
+
+  # CPB marker y-positions: adjust y_cold_bar to shift coldest band up
+  y_cold_bar <- 600   
+  y_warm_bar <- 600    
+
+  # --- Coldest CPB markers (drawn first so warm layer renders on top) ---
+  if(nrow(cpb_cold) > 0) {
+    if(!is.na(cpb_cold$CPB50_month[1]))
+      p <- p + geom_vline(xintercept = cpb_cold$CPB50_month[1],
+                          color = col_cold, linetype = "dashed", linewidth = 0.4)
+    if(!is.na(cpb_cold$CPB25_month[1]))
+      p <- p + annotate("point", x = cpb_cold$CPB25_month[1], y = y_cold_bar,
+                        shape = 24, size = 1, fill = NA, color = col_cold)
+    if(!is.na(cpb_cold$CPB75_month[1]))
+      p <- p + annotate("point", x = cpb_cold$CPB75_month[1], y = y_cold_bar,
+                        shape = 25, size = 1, fill = NA, color = col_cold)
+  }
+  
+# --- Warmest CPB markers (drawn after coldest to render on top) ---
+  if(nrow(cpb_warm) > 0) {
+    if(!is.na(cpb_warm$CPB50_month[1]))
+      p <- p + geom_vline(xintercept = cpb_warm$CPB50_month[1],
+                          color = col_warm, linetype = "dashed", linewidth = 0.4)
+    if(!is.na(cpb_warm$CPB25_month[1]))
+      p <- p + annotate("point", x = cpb_warm$CPB25_month[1], y = y_warm_bar,
+                        shape = 24, size = 0.85, fill = NA, color = col_warm)
+    if(!is.na(cpb_warm$CPB75_month[1]))
+      p <- p + annotate("point", x = cpb_warm$CPB75_month[1], y = y_warm_bar,
+                        shape = 25, size = 0.85, fill = NA, color = col_warm)
+  }    
+
+  p <- p + annotate("text", x = 1.3, y = 9500,   # x=left-right, y=up-down
+                    label = polygon_name, hjust = 0,
+                    size = 2, fontface = "bold", color = "black")
+  
+  p + scale_x_continuous(breaks = c(1, 5, 9),
+                         limits = c(1, 12), expand = c(0.02, 0)) +
+    scale_y_continuous(breaks = c(0, 6000, 12000),
+                       limits = c(0, 12000), expand = c(0, 0)) +
+    labs() +
+    theme_panel
+}
+
+# ==================== GRID + LEGEND ====================
+generate_focus_grid_cw <- function(monthly_data, cpb_data, polygon_grid, 
+                                   group_name, output_dir = here::here("output", "figures")) {
+  
+  max_row <- max(polygon_grid$Row)
+  max_col <- max(polygon_grid$Col)
+  
+  plot_list <- list()
+  for(r in 1:max_row) {
+    for(c in 1:max_col) {
+      poly_info <- polygon_grid %>% filter(Row == r, Col == c)
+      if(nrow(poly_info) > 0) {
+        plot_list[[paste0(r, "_", c)]] <- 
+          create_panel_cw(poly_info$Name[1], monthly_data, cpb_data)
+      } else {
+        plot_list[[paste0(r, "_", c)]] <- ggplot() + theme_void()
+      }
+    }
+  }
+  
+  grid_plot <- wrap_plots(plot_list, nrow = max_row, ncol = max_col)
+  
+  
+  legend_plot <- ggplot() +
+    # Line symbols: coldest and warmest
+    annotate("segment", x = 0.5, xend = 1.5, y = 2, yend = 2,
+             color = "#2166AC", linewidth = 1) +
+    annotate("segment", x = 1.7, xend = 2.0, y = 2, yend = 2,
+             color = "#2166AC", linewidth = 0.5, linetype = "dashed") +
+    annotate("text", x = 2.2, y = 2, label = "1958-1970 (coldest)",
+             hjust = 0, size = 2.8) +
+    annotate("segment", x = 6, xend = 7, y = 2, yend = 2,
+             color = "#B2182B", linewidth = 1) +
+    annotate("segment", x = 7.2, xend = 7.5, y = 2, yend = 2,
+             color = "#B2182B", linewidth = 0.5, linetype = "dashed") +
+    annotate("text", x = 7.7, y = 2, label = "2001-2010 (warmest)",
+             hjust = 0, size = 2.8) +
+    # # CPB25: blue and red open up-triangles
+    # annotate("point", x = 1.0, y = 1.2, shape = 24, size = 2,
+    #          fill = NA, color = "#2166AC") +
+    # annotate("point", x = 1.6, y = 1.2, shape = 24, size = 2,
+    #          fill = NA, color = "#B2182B") +
+    # annotate("text", x = 2.0, y = 1.2, label = "CPB25", hjust = 0, size = 2.5) +
+    # # CPB50: dashed line (generic grey)
+    # annotate("segment", x = 3.8, xend = 4.3, y = 1.2, yend = 1.2,
+    #          linetype = "dashed", color = "grey40", linewidth = 0.5) +
+    # annotate("text", x = 4.5, y = 1.2, label = "CPB50", hjust = 0, size = 2.5) +
+    # # CPB75: blue and red open down-triangles
+    # annotate("point", x = 6.3, y = 1.2, shape = 25, size = 2,
+    #          fill = NA, color = "#2166AC") +
+    # annotate("point", x = 6.9, y = 1.2, shape = 25, size = 2,
+    #          fill = NA, color = "#B2182B") +
+    # annotate("text", x = 7.3, y = 1.2, label = "CPB75", hjust = 0, size = 2.5) +
+  # CPB25: single open up-triangle (grey)
+    annotate("point", x = 1.0, y = 1.2, shape = 24, size = 2,
+             fill = NA, color = "grey40") +
+    annotate("text", x = 1.4, y = 1.2, label = "CPB25", hjust = 0, size = 2.5) +
+    # CPB50: dashed line (grey)
+    annotate("segment", x = 3.2, xend = 3.7, y = 1.2, yend = 1.2,
+             linetype = "dashed", color = "grey40", linewidth = 0.5) +
+    annotate("text", x = 3.9, y = 1.2, label = "CPB50", hjust = 0, size = 2.5) +
+    # CPB75: single open down-triangle (grey)
+    annotate("point", x = 5.7, y = 1.2, shape = 25, size = 2,
+             fill = NA, color = "grey40") +
+    annotate("text", x = 6.1, y = 1.2, label = "CPB75", hjust = 0, size = 2.5) +
+    annotate("text", x = 7, y = 0.6, label = paste0(group_name, " - Coldest vs Warmest"),
+             size = 3, fontface = "bold") +
+    scale_x_continuous(limits = c(0, 13)) +
+    scale_y_continuous(limits = c(0.3, 2.5)) +
+    theme_void()
+  
+
+  final_fig <- grid_plot / legend_plot + plot_layout(heights = c(1, 0.12))
+  
+  if(!dir.exists(output_dir)) dir.create(output_dir)
+  fn_label <- switch(group_name, "Copepods+Euphausiids" = "DC", group_name)
+  fn_pdf <- file.path(output_dir, paste0("FigS_", fn_label, "_Coldest_vs_Warmest.pdf"))
+  ggsave(fn_pdf, final_fig, width = 15, height = 8.5, units = "cm", device = cairo_pdf)
+  
+  return(final_fig)
+}
+
+# ==================== GENERATE 3 FIGURES ====================
+for(grp in c("Total", "Copepods+Euphausiids", "Others")) {
+  grp_monthly <- monthly_focus %>% filter(Group == grp)
+  grp_cpb <- cpb_focus %>% filter(Group == grp)
+  
+  fig_focus <- generate_focus_grid_cw(
+    monthly_data = grp_monthly,
+    cpb_data = grp_cpb,
+    polygon_grid = polygon_grid_focus,
+    group_name = grp,
+    output_dir = here::here("output", "figures")
+  )
+  print(fig_focus)
+}
+
+# Cleanup data only; keep create_panel_cw() for fig4doutput
+rm(monthly_focus, cpb_focus, polygon_grid_focus,
+   generate_focus_grid_cw, fig_focus)
+invisible(gc())
+
+```
+
+### 4.3 Fig. S5 **Duration and amplitude**
+
+```{r FigS5, echo=FALSE, message=FALSE, warning=FALSE}
+# =============================================================================
+# Fig. S5: Spatial Duration and Amplitude Changes (a-f)
+# Row 1 (a-c): Duration changes - Total | Copepods+Euphausiids | Others
+# Row 2 (d-f): Amplitude changes - Total | Copepods+Euphausiids | Others
+# Polygon fill: 2001-2010 (warmest) vs 1958-1970 (coldest)
+
+# ==================== VERIFY DATA ====================
+if(!exists("polygon_fill_data") || !exists("shape_data") || !exists("hTC2_polygons")) {
+  stop("Required data not found. Please run CPB_Calculation chunk first.")
+}
+
+# ==================== PREPARE SPATIAL DATA ====================
+shape_hTC2 <- shape_data %>%
+  filter(Name %in% hTC2_polygons) %>%
+  st_transform(polar_crs)
+
+# ==================== RECALCULATE FILL DATA: warmest vs first ====================
+first_decade <- "1958-1970"
+warmest_decade <- "2001-2010"
+
+cpb_warmest <- polygon_decade_cpb_three_groups %>%
+  filter(Decade %in% c(first_decade, warmest_decade)) %>%
+  mutate(Decade_clean = gsub("-", "_", Decade)) %>%
+  pivot_wider(
+    id_cols = c(Name, Group),
+    names_from = Decade_clean,
+    values_from = c(duration, amplitude),
+    names_sep = "_"
+  )
+
+first_clean <- gsub("-", "_", first_decade)
+warmest_clean <- gsub("-", "_", warmest_decade)
+
+polygon_fill_warmest <- cpb_warmest %>%
+  mutate(
+    duration_change = .data[[paste0("duration_", warmest_clean)]] - 
+                      .data[[paste0("duration_", first_clean)]],
+    amplitude_change = .data[[paste0("amplitude_", warmest_clean)]] - 
+                       .data[[paste0("amplitude_", first_clean)]],
+    amplitude_pct_change = (amplitude_change / 
+                           .data[[paste0("amplitude_", first_clean)]]) * 100,
+    # Duration bins (7-level)
+    duration_bin = case_when(
+      duration_change <= -60 ~ "Over 60d decrease",
+      duration_change > -60 & duration_change <= -30 ~ "30-60d decrease",
+      duration_change > -30 & duration_change < -5 ~ "5-30d decrease",
+      duration_change >= -5 & duration_change <= 5 ~ "Less than 5d change",
+      duration_change > 5 & duration_change <= 30 ~ "5-30d increase",
+      duration_change > 30 & duration_change <= 60 ~ "30-60d increase",
+      duration_change > 60 ~ "Over 60d increase"
+    ),
+    duration_bin = factor(duration_bin, levels = c(
+      "Over 60d decrease", "30-60d decrease", "5-30d decrease", 
+      "Less than 5d change",
+      "5-30d increase", "30-60d increase", "Over 60d increase"
+    )),
+    # Amplitude bins (7-level)
+    amplitude_bin = case_when(
+      amplitude_pct_change <= -100 ~ "Over 100% decrease",
+      amplitude_pct_change > -100 & amplitude_pct_change <= -50 ~ "50-100% decrease",
+      amplitude_pct_change > -50 & amplitude_pct_change < -5 ~ "5-50% decrease",
+      amplitude_pct_change >= -5 & amplitude_pct_change <= 5 ~ "Less than 5% change",
+      amplitude_pct_change > 5 & amplitude_pct_change <= 50 ~ "5-50% increase",
+      amplitude_pct_change > 50 & amplitude_pct_change <= 100 ~ "50-100% increase",
+      amplitude_pct_change > 100 ~ "Over 100% increase"
+    ),
+    amplitude_bin = factor(amplitude_bin, levels = c(
+      "Over 100% decrease", "50-100% decrease", "5-50% decrease",
+      "Less than 5% change",
+      "5-50% increase", "50-100% increase", "Over 100% increase"
+    ))
+  )
+
+# ==================== COLOR SCHEME ====================
+CHANGE_COLORS_7 <- c(
+  "Over 60d decrease" = "#08306B", "30-60d decrease" = "#2171B5",
+  "5-30d decrease" = "#6BAED6", "Less than 5d change" = "#D9D9D9",
+  "5-30d increase" = "#FC9272", "30-60d increase" = "#CB181D",
+  "Over 60d increase" = "#67000D"
+)
+
+AMP_COLORS_7 <- c(
+  "Over 100% decrease" = "#08306B", "50-100% decrease" = "#2171B5",
+  "5-50% decrease" = "#6BAED6", "Less than 5% change" = "#D9D9D9",
+  "5-50% increase" = "#FC9272", "50-100% increase" = "#CB181D",
+  "Over 100% increase" = "#67000D"
+)
+
+# ==================== MAP FUNCTION ====================
+create_change_map <- function(fill_var, color_scale, group_filter, title_text) {
+  
+  fill_spatial <- shape_hTC2 %>%
+    left_join(polygon_fill_warmest %>% 
+                filter(Group == group_filter) %>%
+                dplyr::select(Name, fill_val = all_of(fill_var)), 
+              by = "Name")
+  
+  ggplot() +
+    geom_polygon(data = world_map_polar, aes(x = x, y = y, group = group),
+                 fill = LAND_COLOR, color = LAND_BORDER, linewidth = 0.08) +
+    geom_sf(data = fill_spatial, aes(fill = fill_val),
+            color = "white", linewidth = 0.15, show.legend = FALSE) +
+    scale_fill_manual(values = color_scale, na.value = "grey90", drop = FALSE) +
+    coord_sf(crs = polar_crs, expand = FALSE) +
+    labs(title = title_text) +
+    theme_void(base_family = "Arial") +
+    theme(
+      legend.position = "none",
+      plot.title = element_text(size = 10, face = "bold", hjust = 0.5),
+      plot.margin = margin(3, 3, 3, 3)
+    )
+}
+
+# ==================== CREATE 6 MAPS ====================
+map_a <- create_change_map("duration_bin", CHANGE_COLORS_7, "Total", 
+                           "Total biomass\n(Duration)")
+map_b <- create_change_map("duration_bin", CHANGE_COLORS_7, "Copepods+Euphausiids",
+                           "Dominant crustaceans\n(Duration)")
+map_c <- create_change_map("duration_bin", CHANGE_COLORS_7, "Others",
+                           "Remaining taxa\n(Duration)")
+
+map_d <- create_change_map("amplitude_bin", AMP_COLORS_7, "Total",
+                           "Total biomass\n(Amplitude)")
+map_e <- create_change_map("amplitude_bin", AMP_COLORS_7, "Copepods+Euphausiids",
+                           "Dominant crustaceans\n(Amplitude)")
+map_f <- create_change_map("amplitude_bin", AMP_COLORS_7, "Others",
+                           "Remaining taxa\n(Amplitude)")
+
+# ==================== DURATION LEGEND ====================
+legend_dur <- ggplot() +
+  geom_tile(data = data.frame(x = 1:7, y = 0,
+                              cat = factor(names(CHANGE_COLORS_7), levels = names(CHANGE_COLORS_7))),
+            aes(x = x, y = y, fill = cat), width = 1, height = 0.6) +
+  scale_fill_manual(values = CHANGE_COLORS_7, guide = "none") +
+  annotate("text", x = 2, y = 1.2, label = "Decrease (days)", size = 2.5, fontface = "bold", color = "#08306B") +
+  annotate("text", x = 6, y = 1.2, label = "Increase (days)", size = 2.5, fontface = "bold", color = "#CB181D") +
+  annotate("text", x = 1, y = -0.9, label = ">60", size = 2.0) +
+  annotate("text", x = 2, y = -0.9, label = "30-60", size = 2.0) +
+  annotate("text", x = 3, y = -0.9, label = "5-30", size = 2.0) +
+  annotate("text", x = 4, y = -0.9, label = "<±5", size = 2.0) +
+  annotate("text", x = 5, y = -0.9, label = "5-30", size = 2.0) +
+  annotate("text", x = 6, y = -0.9, label = "30-60", size = 2.0) +
+  annotate("text", x = 7, y = -0.9, label = ">60", size = 2.0) +
+  # annotate("text", x = 4, y = -1.8, label = "2001-2010 (warmest) vs 1958-1970", size = 2.2) +
+  scale_x_continuous(limits = c(0.3, 7.7), expand = c(0, 0)) +
+  scale_y_continuous(limits = c(-2.2, 1.6), expand = c(0, 0)) +
+  theme_void() +
+  theme(plot.margin = margin(2, 5, 2, 5))
+
+# ==================== AMPLITUDE LEGEND ====================
+legend_amp <- ggplot() +
+  geom_tile(data = data.frame(x = 1:7, y = 0,
+                              cat = factor(names(AMP_COLORS_7), levels = names(AMP_COLORS_7))),
+            aes(x = x, y = y, fill = cat), width = 1, height = 0.6) +
+  scale_fill_manual(values = AMP_COLORS_7, guide = "none") +
+  annotate("text", x = 2, y = 1.2, label = "Decrease (%)", size = 2.5, fontface = "bold", color = "#08306B") +
+  annotate("text", x = 6, y = 1.2, label = "Increase (%)", size = 2.5, fontface = "bold", color = "#CB181D") +
+  annotate("text", x = 1, y = -0.9, label = ">100", size = 2.0) +
+  annotate("text", x = 2, y = -0.9, label = "50-100", size = 2.0) +
+  annotate("text", x = 3, y = -0.9, label = "5-50", size = 2.0) +
+  annotate("text", x = 4, y = -0.9, label = "<±5", size = 2.0) +
+  annotate("text", x = 5, y = -0.9, label = "5-50", size = 2.0) +
+  annotate("text", x = 6, y = -0.9, label = "50-100", size = 2.0) +
+  annotate("text", x = 7, y = -0.9, label = ">100", size = 2.0) +
+  # annotate("text", x = 4, y = -1.8, label = "2001-2010 (warmest) vs 1958-1970", size = 2.2) +
+  scale_x_continuous(limits = c(0.3, 7.7), expand = c(0, 0)) +
+  scale_y_continuous(limits = c(-2.2, 1.6), expand = c(0, 0)) +
+  theme_void() +
+  theme(plot.margin = margin(2, 5, 2, 5))
+
+# ==================== COMBINE ====================
+combined_fig <- (map_a | map_b | map_c) / legend_dur /
+                (map_d | map_e | map_f) / legend_amp +
+  plot_layout(heights = c(1, 0.15, 1, 0.15)) +
+  plot_annotation(tag_levels = list(c('a', 'b', 'c', '', 'd', 'e', 'f', ''))) &
+  theme(plot.tag = element_text(size = 14, face = "bold"))
+
+print(combined_fig)
+
+# ==================== SAVE ====================
+ggsave(here::here("output", "figures", "FigS5_Duration_Amplitude_Spatial.pdf"), combined_fig,
+       width = 18.3, height = 14, units = "cm", device = cairo_pdf)
+
+# ==================== CAPTION ====================
+n_poly <- length(hTC2_polygons)
+FigS5_caption <- sprintf(
+"Supplementary Fig. S5 | Spatial patterns of phenological changes in zooplankton biomass between coldest and warmest decades across 28 consistently sampled CPR polygons in the North Atlantic. (a–c) Changes of duration of the biomass peak for total biomass, dominant crustaceans (copepods and euphausiids), and remaining taxa. (d–f) Seasonal amplitude changes for total biomass, dominant crustaceans, and remaining taxa. All panels show changes between the warmest (2001-2010) and coldest (1958-1970) decades. Blue indicates decrease, red indicates increase, and grey indicates minimal change (<±5 days or <±5%%). Median indices were used.")
+cat("\n", safe_wrap_title(FigS5_caption, 85), "\n")
+
+# ==================== CLEANUP ====================
+rm(map_a, map_b, map_c, map_d, map_e, map_f, shape_hTC2,
+   legend_dur, legend_amp, cpb_warmest, polygon_fill_warmest,
+   first_clean, warmest_clean)
+invisible(gc())
+
+```
+
+### 4.4 Fig. S6
+
+```{r figS6, echo=FALSE, message=FALSE, warning=FALSE}
+# =============================================================================
+# Fig. S6: Supplementary Phenology Analysis
+# Row 1 (a-c): Duration trends across decades
+# Row 2 (d-f): Amplitude trends across decades  
+# =============================================================================
+
+# ==================== VERIFY DATA ====================
+if(!exists("polygon_cpb_3groups") || !exists("decade_cpb_summary")) {
+  stop("Required data not found. Please run CPB_Calculation chunk first.")
+}
+
+# ==================== Y-AXIS LIMITS ====================
+dur_ylim <- c(60, 160)
+amp_ylim <- c(1000, 9500)
+amp_breaks <- seq(2000, 8000, 2000)
+
+# ==================== DECADE SHADING DATA ====================
+shade_coldest <- data.frame(xmin = 1958, xmax = 1970, ymin = -Inf, ymax = Inf)
+shade_warmest <- data.frame(xmin = 2001, xmax = 2010, ymin = -Inf, ymax = Inf)
+
+# ==================== THEME ====================
+theme_supp <- theme_minimal(base_size = 8) +
+  theme(
+    text = element_text(color = "black"),
+    axis.title = element_text(size = 8, face = "bold"),
+    axis.text = element_text(size = 7),
+    axis.text.x = element_text(size = 6),
+    axis.line = element_line(linewidth = LINE_AXIS, color = "black"),
+    axis.ticks = element_line(linewidth = LINE_AXIS, color = "black"),
+    axis.ticks.length = unit(0.1, "cm"),
+    panel.grid.major = element_line(linewidth = LINE_REF, color = "grey90"),
+    panel.grid.minor = element_blank(),
+    panel.border = element_rect(color = "black", fill = NA, linewidth = LINE_AXIS),
+    plot.title = element_text(size = 8, face = "bold", hjust = 0.5),
+    legend.position = "none",
+    plot.margin = margin(2, 4, 2, 2)
+  )
+
+# ==================== ROW 1: DURATION TRENDS (a-c) ====================
+create_duration_trend <- function(group_name, title_text) {
+  
+  poly_data <- polygon_cpb_3groups %>%
+    filter(Group == group_name) %>%
+    mutate(Decade_Mid = get_decade_midpoint(Decade))
+  
+  summary_data <- decade_cpb_summary %>%
+    filter(Group == group_name)
+  
+  ggplot() +
+    geom_rect(data = shade_coldest, aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax),
+              fill = "#2166AC", alpha = 0.15, inherit.aes = FALSE) +
+    geom_rect(data = shade_warmest, aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax),
+              fill = "#FF8C00", alpha = 0.15, inherit.aes = FALSE) +
+    geom_point(data = poly_data, aes(x = Decade_Mid, y = duration),
+               alpha = 0.2, size = 1.8, color = "gray50") +
+    geom_line(data = summary_data, aes(x = Decade_Midpoint, y = median_duration),
+              color = "#762A83", linewidth = 0.9) +
+    geom_point(data = summary_data, aes(x = Decade_Midpoint, y = median_duration),
+               color = "#762A83", fill = "white", size = 2.2, shape = 21, stroke = 0.4) +
+    scale_x_continuous(breaks = seq(1970, 2020, 10), expand = c(0.02, 0)) +
+    scale_y_continuous(limits = dur_ylim, breaks = seq(60, 160, 20)) +
+    labs(x = "Year", y = "Duration (days)", title = title_text) +
+    theme_supp
+}
+
+sa <- create_duration_trend("Total", "Total")
+sb <- create_duration_trend("Copepods+Euphausiids", "Dominant crustaceans")
+sc <- create_duration_trend("Others", "Remaining taxa")
+
+# ==================== ROW 2: AMPLITUDE TRENDS (d-f) ====================
+create_amplitude_trend <- function(group_name, title_text) {
+  
+  poly_data <- polygon_cpb_3groups %>%
+    filter(Group == group_name) %>%
+    mutate(Decade_Mid = get_decade_midpoint(Decade))
+  
+  summary_data <- decade_cpb_summary %>%
+    filter(Group == group_name)
+  
+  ggplot() +
+    geom_rect(data = shade_coldest, aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax),
+              fill = "#2166AC", alpha = 0.15, inherit.aes = FALSE) +
+    geom_rect(data = shade_warmest, aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax),
+              fill = "#FF8C00", alpha = 0.15, inherit.aes = FALSE) +
+    geom_point(data = poly_data, aes(x = Decade_Mid, y = amplitude),
+               alpha = 0.2, size = 1.8, color = "gray50") +
+    geom_line(data = summary_data, aes(x = Decade_Midpoint, y = median_amplitude),
+              color = "#1B7837", linewidth = 0.9) +
+    geom_point(data = summary_data, aes(x = Decade_Midpoint, y = median_amplitude),
+               color = "#1B7837", fill = "white", size = 2.2, shape = 21, stroke = 0.4) +
+    scale_x_continuous(breaks = seq(1970, 2020, 10), expand = c(0.02, 0)) +
+    scale_y_continuous(limits = amp_ylim, breaks = amp_breaks) +
+    labs(x = "Year", y = expression("Amplitude (µg C m"^-3*")"), title = title_text) +
+    theme_supp
+}
+
+sd <- create_amplitude_trend("Total", "Total")
+se <- create_amplitude_trend("Copepods+Euphausiids", "Dominant crustaceans")
+sf <- create_amplitude_trend("Others", "Remaining taxa")
+
+# ==================== COMBINE ALL PANELS ====================
+figS6 <- (sa | sb | sc) / (sd | se | sf) +
+  plot_layout(heights = c(1, 1)) +
+  plot_annotation(tag_levels = "a") &
+  theme(plot.tag = element_text(size = 10, face = "bold"))
+
+print(figS6)
+
+# ==================== SAVE OUTPUT ====================
+
+
+ggsave(here::here("output", "figures", "FigS6_Phenology_Trends.pdf"), figS6,
+       width = 18.3, height = 11, units = "cm", device = cairo_pdf)
+
+# ==================== CAPTION ====================
+FigS6_caption <- sprintf(
+  "Fig. S6. Phenological trends across %d high-confidence polygons (1958-2021). 
+(a-c) Duration trends across six decades for total biomass, dominant crustaceans, 
+and remaining taxa. Purple line: median; gray points: individual polygons. (d-f) 
+Amplitude trends. Green line: median. Blue shading: coldest decade (1958-1970); 
+orange shading: warmest decade (2001-2010).",
+  length(hTC2_polygons))
+
+cat("\n", safe_wrap_title(FigS6_caption, 80), "\n")
+
+# ==================== CLEANUP ====================
+rm(sa, sb, sc, sd, se, sf, figS6, dur_ylim, amp_ylim, amp_breaks, shade_coldest, shade_warmest)
+invisible(gc())
+
+```
